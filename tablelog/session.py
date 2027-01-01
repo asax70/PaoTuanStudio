@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import bisect
 import json
 import os
 import re
@@ -17,10 +18,12 @@ from pathlib import Path
 from typing import Callable
 
 from . import APP_FULL_NAME, __version__, archive, audio, config, exporter, models, tags
-from .asr import StreamingASR
+from .asr import MultiLaneASR, StreamingASR
 from .voiceprint import VoiceprintEngine
 
 DEFAULT_SPEAKERS = ["主持人", "调查员A", "调查员B"]
+PARALLEL_LOCAL_MIC_KEY = "__local_mic__"
+PARALLEL_SOURCE_ID = "oopz:parallel"
 ACTIVE_STATUS = {"starting", "recording", "paused", "stopping"}
 
 
@@ -71,6 +74,8 @@ class SessionManager:
         self._speaker_override_source = ""  # Oopz 单人源固定归属的发言人名
         self._companion_mic_enabled = bool(self._prefs.get("companion_mic_enabled", False))
         self._companion_mic_id = str(self._prefs.get("companion_mic_id") or "")
+        self._parallel_mic_enabled = bool(self._prefs.get("parallel_mic_enabled", False))
+        self._parallel_mic_name = str(self._prefs.get("parallel_mic_name") or "")
         self._vp_live: dict | None = None   # 现场录声纹任务 {name, device_id, seconds, elapsed}
         self._vp_live_stop = threading.Event()
 
@@ -86,7 +91,11 @@ class SessionManager:
         self._last_sound_at = time.monotonic()
         self._silence_warn = False
 
-        self._asr = StreamingASR(self._on_asr_event, models_dir=self.models_dir)
+        self._asr_single = StreamingASR(lambda ev: self._on_asr_event(ev, engine="single"), models_dir=self.models_dir)
+        self._asr_parallel: MultiLaneASR | None = None
+        self._asr = self._asr_single
+        self._active_asr_engine = "single"
+        self._partial_spk = ""
         self._asr_enabled = True
         self._closed = False
 
@@ -113,6 +122,8 @@ class SessionManager:
                 "last_source_id": self._source_id,
                 "companion_mic_enabled": self._companion_mic_enabled,
                 "companion_mic_id": self._companion_mic_id,
+                "parallel_mic_enabled": self._parallel_mic_enabled,
+                "parallel_mic_name": self._parallel_mic_name,
             })
         except Exception:
             pass
@@ -229,6 +240,8 @@ class SessionManager:
                 "file": self._file_path.name if self._file_path else None,
                 "companion_mic_enabled": self._companion_mic_enabled,
                 "companion_mic_id": self._companion_mic_id,
+                "parallel_mic_enabled": self._parallel_mic_enabled,
+                "parallel_mic_name": self._parallel_mic_name,
                 "vp_live": dict(self._vp_live) if self._vp_live else None,
             }
         self._emit(st)
@@ -278,6 +291,8 @@ class SessionManager:
                 "file": self._file_path.name if self._file_path else None,
                 "companion_mic_enabled": self._companion_mic_enabled,
                 "companion_mic_id": self._companion_mic_id,
+                "parallel_mic_enabled": self._parallel_mic_enabled,
+                "parallel_mic_name": self._parallel_mic_name,
                 "vp_live": dict(self._vp_live) if self._vp_live else None,
                 "silence_warn": self._silence_warn,
                 "silence_seconds": round(max(0.0, time.monotonic() - self._last_sound_at), 1) if self._status == "recording" else 0.0,
@@ -292,6 +307,8 @@ class SessionManager:
         for d in self._compute_devices():
             if d["id"] == device_id:
                 return d.get("name") or device_id, str(d.get("speaker_name") or "")
+        if device_id == PARALLEL_SOURCE_ID:
+            return "Oopz · 全场分轨并行（按昵称自动分人）", ""
         return device_id or "未知设备", ""
 
     def set_source(self, device_id: str) -> None:
@@ -320,6 +337,24 @@ class SessionManager:
             if not self._source_id:
                 self._source_id = audio.default_device_id()
             self._source_name, self._speaker_override_source = self._find_source_name(self._source_id)
+            if self._source_id == PARALLEL_SOURCE_ID:
+                if self.oopz is None or not self.oopz.snapshot().get("running"):
+                    raise RuntimeError("Oopz 监听尚未连接，请先在「Oopz 语音房监听」连接后再用全场分轨并行")
+                if self._asr_parallel is None:
+                    self._asr_parallel = MultiLaneASR(
+                        lambda ev: self._on_asr_event(ev, engine="parallel"), models_dir=self.models_dir
+                    )
+                self._asr = self._asr_parallel
+                self._active_asr_engine = "parallel"
+                init_lanes: list[tuple[str, str]] = []
+                if self._parallel_mic_enabled:
+                    mic_label = self._parallel_mic_name.strip() or self._current_speaker or "我"
+                    init_lanes.append((PARALLEL_LOCAL_MIC_KEY, mic_label))
+                self._asr_parallel.set_lanes(init_lanes)
+            else:
+                if self._asr is self._asr_parallel:
+                    self._asr = self._asr_single
+                self._active_asr_engine = "single"
             self._save_prefs_locked()
             self._status = "starting"
             self._stopping_since = None
@@ -404,6 +439,8 @@ class SessionManager:
         self._emit_status()
 
     def _companion_mic_active_locked(self, source_id: str) -> bool:
+        if source_id == PARALLEL_SOURCE_ID:
+            return False
         if not self._companion_mic_enabled or not source_id:
             return False
         if source_id.startswith("oopz:") or source_id.startswith("demo:"):
@@ -413,8 +450,48 @@ class SessionManager:
                 return d.get("kind") == "loopback"
         return False
 
+    def set_parallel_mic(self, on: bool, name: str | None = None) -> None:
+        """并行分轨模式下：是否把机主麦克风作为独立一路识别，并指定固定发言人名字（不混入队友流）。"""
+        with self._lock:
+            if self._status in ACTIVE_STATUS:
+                raise RuntimeError("录制中已锁定声音来源，请先停止记录再修改机主声轨设置")
+            self._parallel_mic_enabled = bool(on)
+            if name is not None:
+                self._parallel_mic_name = str(name).strip()[:24]
+            self._save_prefs_locked()
+        self._emit_status()
+
+    def _make_parallel_capture(self, should_pause):
+        if self.oopz is None:
+            raise RuntimeError("Oopz 监听桥未初始化")
+        cap = audio.ParallelLaneCapture(
+            list_sources=self.oopz.parallel_sources,
+            pull_source=self.oopz.pop_member_bytes,
+            on_lane_frame=self._on_parallel_lane_frame,
+            on_lane_open=self._parallel_lane_open,
+            on_lane_close=self._parallel_lane_close,
+            on_level=self._on_level,
+            on_error=self._on_capture_error,
+            should_pause=should_pause,
+        )
+        if self._parallel_mic_enabled:
+            mic_id = self._companion_mic_id or self._default_mic_id_locked()
+            if not mic_id:
+                raise RuntimeError("已开启并行模式的「同时录入我自己的麦克风」，但未找到可用本机麦克风")
+            mic_cap = audio.SoundcardCapture(
+                mic_id,
+                on_frame=lambda pcm: self._on_parallel_lane_frame(PARALLEL_LOCAL_MIC_KEY, pcm),
+                on_level=None,
+                on_error=self._on_capture_error,
+                should_pause=should_pause,
+            )
+            cap.attach_mic(mic_cap)
+        return cap
+
     def _make_capture_locked(self, source_id: str, speed: float):
         should_pause = lambda: self._status == "paused"  # noqa: E731
+        if source_id == PARALLEL_SOURCE_ID:
+            return self._make_parallel_capture(should_pause)
         if self._companion_mic_active_locked(source_id):
             mic_id = self._companion_mic_id or self._default_mic_id_locked()
             if not mic_id:
@@ -507,8 +584,12 @@ class SessionManager:
             if cap is not None:
                 cap.stop()
             self._asr.stop(finalize=False)
+            if self._asr_parallel is not None and self._asr_parallel is not self._asr:
+                self._asr_parallel.stop(finalize=False)
             time.sleep(0.05)
             self._asr.close()
+            if self._asr_parallel is not None and self._asr_parallel is not self._asr:
+                self._asr_parallel.close()
         finally:
             with self._lock:
                 if self._file_path is not None:
@@ -533,6 +614,38 @@ class SessionManager:
                     pass
 
     # ------------------------------------------------------------------ 回调
+    def _parallel_lane_open(self, key: str, name: str) -> None:
+        with self._lock:
+            if self._status != "recording" or self._source_id != PARALLEL_SOURCE_ID or self._asr_parallel is None:
+                return
+            clock = self._duration_locked()
+            eng = self._asr_parallel
+        eng.add_lane(key, name, clock_offset=clock)
+
+    def _parallel_lane_close(self, key: str) -> None:
+        with self._lock:
+            eng = self._asr_parallel
+        if eng is not None:
+            eng.remove_lane(key)
+
+    def _on_parallel_lane_frame(self, key: str, pcm: bytes) -> None:
+        need_silence_emit = False
+        with self._lock:
+            if self._status != "recording":
+                return
+            _, rms, peak = audio.pcm_level_and_energy(pcm)
+            if audio.is_audible(rms, peak):
+                self._last_sound_at = time.monotonic()
+                if self._silence_warn:
+                    self._silence_warn = False
+                    need_silence_emit = True
+            eng = self._asr
+        if need_silence_emit:
+            self._emit({"type": "silence", "warn": False})
+            self._emit_status()
+        if hasattr(eng, "feed_lane"):
+            eng.feed_lane(key, pcm)
+
     def _on_frame(self, pcm: str | bytes) -> None:
         data = bytes(pcm)
         with self._lock:
@@ -650,7 +763,9 @@ class SessionManager:
     def _silence_message(self) -> str:
         return "几乎听不到声音（已持续约 8 秒以上无有效声音）：请检查麦克风是否被静音、输入源是否选对，或系统声音/语音房音量是否未播放。"
 
-    def _on_asr_event(self, ev: dict) -> None:
+    def _on_asr_event(self, ev: dict, engine: str | None = None) -> None:
+        if engine is not None and engine != self._active_asr_engine:
+            return
         kind = ev.get("type")
         ev_run = ev.get("run")
         if kind == "partial":
@@ -660,11 +775,12 @@ class SessionManager:
                     return
                 if self._status not in ("recording", "paused", "stopping"):
                     return
-                if text == self._partial:
+                spk = ev.get("speaker") or self._speaker_override_source or self._current_speaker
+                if text == self._partial and spk == self._partial_spk:
                     return
                 self._partial = text
+                self._partial_spk = spk
                 self._partial_t0 = float(ev.get("t0") or 0.0)
-                spk = self._speaker_override_source or self._current_speaker
                 payload = {"type": "partial", "text": text, "t0": round(self._partial_t0, 2), "speaker": spk}
             self._emit(payload)
 
@@ -678,16 +794,17 @@ class SessionManager:
                     return
                 if self._status not in ("recording", "paused", "stopping"):
                     return
+                fixed_spk = str(ev.get("speaker") or "")
                 seg = {
                     "id": self._next_id,
                     "t0": round(float(ev.get("t0") or 0.0), 2),
                     "t1": round(max(float(ev.get("t0") or 0.0), float(ev.get("t1") or 0.0)), 2),
                     "text": text,
-                    "speaker": self._speaker_override_source or self._current_speaker,
+                    "speaker": fixed_spk or self._speaker_override_source or self._current_speaker,
                     "tags": tags.tag_text(text) if self._tags_enabled else [],
                     "proofread": False,
                     "manual_speaker": False,
-                    "source_fixed_speaker": bool(self._speaker_override_source),
+                    "source_fixed_speaker": bool(fixed_spk) or bool(self._speaker_override_source),
                     "vp_name": None,
                     "vp_score": None,
                     "emb": None,
@@ -695,8 +812,11 @@ class SessionManager:
                 if seg["speaker"] and seg["speaker"] not in self._speakers:
                     self._speakers.append(seg["speaker"])
                 self._next_id += 1
-                self._segments.append(seg)
-                self._partial = ""
+                pos = bisect.bisect_right([float(x.get("t0") or 0.0) for x in self._segments], seg["t0"])
+                self._segments.insert(pos, seg)
+                if not fixed_spk or fixed_spk == self._partial_spk:
+                    self._partial = ""
+                    self._partial_spk = ""
                 self._partial_t0 = 0.0
                 # 落定即写盘：崩溃最多丢最后一句
                 self._save_locked()

@@ -156,7 +156,32 @@ class OopzBridge:
                     "speaker_name": "",
                     "is_default": False,
                 })
+                out.append({
+                    "id": "oopz:parallel",
+                    "name": "Oopz · 全场分轨并行（按昵称自动分人）",
+                    "kind": "oopz_parallel",
+                    "speaker_name": "",
+                    "is_default": False,
+                })
             return out
+
+    def parallel_sources(self) -> dict[str, str]:
+        """返回当前可并行识别的真实成员队列键 -> 昵称（按真实队列键去重，排除监听端自身）。"""
+        with self._lock:
+            out: dict[str, str] = {}
+            for k, info in self._tracks.items():
+                real = self._aliases.get(k, k)
+                if real == k and not info.get("virtual") and info.get("active", True) and real != self._self_agora_uid:
+                    out[real] = info.get("name") or f"成员{real[-4:]}"
+            for k in self._queues:
+                real = self._aliases.get(k, k)
+                if real != self._self_agora_uid and real not in out:
+                    out[real] = f"成员{real[-4:]}"
+            return out
+
+    def pop_member_bytes(self, key: str, max_bytes: int) -> bytes:
+        """从指定成员的队列拉取最多 max_bytes 字节（与单人拉流共用余量管理）。"""
+        return self._pop_queue(key, max_bytes)
 
     # ---------------- 启停 ----------------
     def start(self, area: str, channel: str) -> dict:
@@ -680,6 +705,8 @@ class OopzBridge:
     def capture_for(self, device_id: str, on_frame, on_level=None, on_error=None, should_pause=None):
         if not device_id.startswith("oopz:"):
             raise OopzError("不是有效的 Oopz 来源")
+        if device_id == "oopz:parallel":
+            raise OopzError("全场分轨并行由会话多路识别模式直接拉取，不走单源混音拉流")
         if device_id == "oopz:mix":
             return CadenceCapture(
                 self._mix_frame, on_frame, on_level, on_error, should_pause

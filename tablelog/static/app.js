@@ -293,6 +293,8 @@
         if (m.file !== undefined) S.state.file = m.file;
         if (m.companion_mic_enabled !== undefined) S.state.companion_mic_enabled = m.companion_mic_enabled;
         if (m.companion_mic_id !== undefined) S.state.companion_mic_id = m.companion_mic_id;
+        if (m.parallel_mic_enabled !== undefined) S.state.parallel_mic_enabled = m.parallel_mic_enabled;
+        if (m.parallel_mic_name !== undefined) S.state.parallel_mic_name = m.parallel_mic_name;
         if (m.vp_live !== undefined) S.vpLiveJob = m.vp_live;
         S.lastStatusAt = Date.now();
         renderStatusUI();
@@ -619,7 +621,7 @@
     const groups = [
       ["麦克风", S.devices.filter((d) => d.kind === "mic")],
       ["系统声音（内录）", S.devices.filter((d) => d.kind === "loopback")],
-      ["Oopz 语音房成员", S.devices.filter((d) => d.kind === "oopz" || d.kind === "oopz_mix")],
+      ["Oopz 语音房成员", S.devices.filter((d) => d.kind === "oopz" || d.kind === "oopz_mix" || d.kind === "oopz_parallel")],
       ["内置示例", S.devices.filter((d) => d.kind === "demo")],
     ];
     // 仅当选项内容/选中项变化时才重建 innerHTML：避免每次 status / Oopz 轮询清空重建导致下拉框被强制收起
@@ -666,7 +668,11 @@
     if (!kind) {
       kind = effId.startsWith("oopz:mix") ? "oopz_mix" : effId.startsWith("oopz:") ? "oopz" : effId.startsWith("demo:") ? "demo" : "mic";
     }
-    const canMix = kind === "loopback" || kind === "oopz" || kind === "oopz_mix";
+    const isParallel = kind === "oopz_parallel" || effId === "oopz:parallel";
+    const canMix = !isParallel && (kind === "loopback" || kind === "oopz" || kind === "oopz_mix");
+    if ($("companionMicSection")) $("companionMicSection").hidden = isParallel;
+    if ($("parallelMicSection")) $("parallelMicSection").hidden = !isParallel;
+    renderParallelMicUI();
     const on = !!S.state.companion_mic_enabled;
     const sw = $("swCompanionMic");
     setSwitchUI(sw, on);
@@ -699,6 +705,21 @@
     }
   }
 
+  function renderParallelMicUI() {
+    if (!S.state) return;
+    const sw = $("swParallelMic");
+    if (!sw) return;
+    const locked = !!S.state.source_locked;
+    setSwitchUI(sw, !!S.state.parallel_mic_enabled);
+    sw.disabled = locked;
+    const inp = $("inputParallelMicName");
+    if (inp) {
+      inp.disabled = locked;
+      inp.placeholder = `你的显示名字（留空用当前发言人：${(S.state.current_speaker || "我")}）`;
+      if (document.activeElement !== inp) inp.value = S.state.parallel_mic_name || "";
+    }
+  }
+
   function renderSpeakerModeUI() {
     if (!S.state) return;
     const vp = S.state.voiceprints || {};
@@ -708,11 +729,13 @@
     $("btnSpkModeManual").setAttribute("aria-pressed", auto ? "false" : "true");
     $("btnSpkModeVp").setAttribute("aria-pressed", auto ? "true" : "false");
     const effId = S.state.source_id || (effectiveDevice() ? effectiveDevice().id : "");
-    const singleOopz = effId.startsWith("oopz:") && effId !== "oopz:mix";
+    const isParallel = effId === "oopz:parallel";
+    const singleOopz = effId.startsWith("oopz:") && effId !== "oopz:mix" && !isParallel;
     let txt = auto
       ? "新段落按声纹库相似度自动标人（需先注册声纹，可在下方、标注页或 Oopz 成员旁提前录入）。"
       : "每段归给你选好的当前发言人。换人时先点下面的身份再开口（声纹只显示相似度，不改你指定的归属）。";
-    if (singleOopz) txt = "当前选了「Oopz · 单人源」，段落固定标为该成员昵称（不受下方归属方式影响）。" + txt;
+    if (isParallel) txt = "分轨并行模式：每位成员独立音轨各自转写、直接标各自昵称；机主麦克风（若上方开启）标你填的名字。全程不走声纹、抢话不串音色，下方开关不影响分轨结果。";
+    else if (singleOopz) txt = "当前选了「Oopz · 单人源」，段落固定标为该成员昵称（不受下方归属方式影响）。" + txt;
     $("speakerModeDesc").textContent = txt;
     $("runSpeakerPickWrap").style.opacity = (!auto || singleOopz) ? "1" : "0.85";
   }
@@ -878,12 +901,13 @@
       if (S.editingId === seg.id) return;
       const fresh = makeTurnEl(seg);
       existing.replaceWith(fresh);
+      reorderTurnNode(list, fresh, seg);
     } else {
       const node = makeTurnEl(seg);
       node.classList.add("new");
       let inserted = false;
       for (const child of list.children) {
-        if (Number(child.dataset.segId) > seg.id) {
+        if (turnAfter(child, seg)) {
           list.insertBefore(node, child);
           inserted = true;
           break;
@@ -894,10 +918,29 @@
     $("zeroState").hidden = S.segments.length > 0;
   }
 
+  function turnAfter(child, seg) {
+    const ct0 = parseFloat(child.dataset.t0 || "0");
+    const st0 = Number(seg.t0 || 0);
+    if (ct0 !== st0) return ct0 > st0;
+    return Number(child.dataset.segId) > seg.id;
+  }
+
+  function reorderTurnNode(list, node, seg) {
+    list.removeChild(node);
+    for (const child of list.children) {
+      if (turnAfter(child, seg)) {
+        list.insertBefore(node, child);
+        return;
+      }
+    }
+    list.appendChild(node);
+  }
+
   function makeTurnEl(seg) {
     const el = document.createElement("div");
     el.className = "turn";
     el.dataset.segId = String(seg.id);
+    el.dataset.t0 = String(seg.t0 || 0);
     el.dataset.sig = turnSig(seg);
     fillTurnInner(el, seg);
     return el;
@@ -1648,7 +1691,7 @@
     const groups = [
       ["麦克风", S.devices.filter((d) => d.kind === "mic")],
       ["系统声音内录", S.devices.filter((d) => d.kind === "loopback")],
-      ["Oopz 成员", S.devices.filter((d) => d.kind === "oopz" || d.kind === "oopz_mix")],
+      ["Oopz 成员", S.devices.filter((d) => d.kind === "oopz" || d.kind === "oopz_mix" || d.kind === "oopz_parallel")],
       ["示例音频", S.devices.filter((d) => d.kind === "demo")],
     ];
     let html = "";
@@ -1952,6 +1995,21 @@
     });
     $("selCompanionMic").addEventListener("change", (ev) => {
       send({ cmd: "set_companion_mic", on: true, device: ev.target.value });
+    });
+    $("swParallelMic").addEventListener("click", () => {
+      const sw = $("swParallelMic");
+      if (sw.disabled) return;
+      send({ cmd: "set_parallel_mic", on: sw.getAttribute("aria-checked") !== "true" });
+    });
+    $("inputParallelMicName").addEventListener("change", (ev) => {
+      send({ cmd: "set_parallel_mic", on: !!(S.state && S.state.parallel_mic_enabled), name: ev.target.value });
+    });
+    $("inputParallelMicName").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.isComposing && ev.keyCode !== 229) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.target.blur();
+      }
     });
     $("vpLiveSource").addEventListener("change", (ev) => {
       S.vpLiveSourcePick = ev.target.value;

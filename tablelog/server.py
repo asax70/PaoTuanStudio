@@ -231,6 +231,11 @@ def create_app(session: SessionManager | None = None, oopz_bridge: OopzBridge | 
                 await asyncio.to_thread(
                     mgr.set_companion_mic, bool(cmd.get("on")), str(dev) if dev is not None else None
                 )
+            elif action == "set_parallel_mic":
+                name = cmd.get("name")
+                await asyncio.to_thread(
+                    mgr.set_parallel_mic, bool(cmd.get("on")), str(name) if name is not None else None
+                )
             elif action == "set_title":
                 await asyncio.to_thread(mgr.set_title, cmd.get("title") or "")
             elif action == "set_speaker":

@@ -302,6 +302,14 @@
           </div>
         </div>
 
+        <div class="setting-row" id="parallelMicSection" hidden>
+          <div class="toggle-row">
+            <div><div class="setting-label">同时录入我自己的麦克风</div><div class="setting-desc" id="parallelMicDesc">分轨并行模式下，你的麦克风单独走一条识别流，直接标你填的名字（不走声纹、不混进队友流）。</div></div>
+            <button class="switch" id="swParallelMic" type="button" role="switch" aria-checked="false" aria-label="同时录入我自己的麦克风"></button>
+          </div>
+          <input id="inputParallelMicName" class="input input-sm" style="margin-top:8px" placeholder="你的显示名字（留空用当前发言人）" maxlength="24" aria-label="机主声轨发言人名字">
+        </div>
+
         <div class="setting-row" id="speakerModeSection">
           <div class="setting-head"><span class="setting-label">发言人识别方式</span></div>
           <div class="seg-tabs" role="group" aria-label="发言人识别方式">

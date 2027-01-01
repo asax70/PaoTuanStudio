@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import re
+import tempfile
 import threading
 import time
 import urllib.request
@@ -1707,3 +1708,281 @@ def test_portable_build_config_and_brand():
     assert "runtime\\python.exe" in bat and "-I -B" in bat and "run.py" in bat
     # 便携脚本内嵌的模型与启动脚本生成逻辑不含用户私有目录
     assert "sessions/" not in "".join(mod.RUNTIME_FILES)
+
+
+# ---------------------------------------------------------------- Oopz 全场分轨并行识别测试
+class _LaneFakeStream:
+    def __init__(self):
+        self.pending = 0
+        self.buf = np.zeros(0, dtype=np.float32)
+        self.text = ""
+
+    def accept_waveform(self, rate, samples):
+        self.buf = np.concatenate([self.buf, np.asarray(samples, dtype=np.float32).reshape(-1)])
+        self.pending += 1
+
+    def input_finished(self):
+        self.pending += 1
+
+
+class _LaneFakeRec:
+    def create_stream(self):
+        return _LaneFakeStream()
+
+    def is_ready(self, s):
+        return s.pending > 0
+
+    def decode_stream(self, s):
+        s.pending = 0
+        nz = s.buf[np.abs(s.buf) > 0.01]
+        if nz.size >= 1000:  # 至少 0.06s 非静音才出字，模拟真实端点不识别纯静音
+            s.text = f"词{int(round(float(np.mean(np.abs(nz)) * 1000)))}"
+
+    def get_result(self, s):
+        return s.text
+
+    def is_endpoint(self, s):
+        return False
+
+    def reset(self, s):
+        s.buf = np.zeros(0, dtype=np.float32)
+        s.text = ""
+        s.pending = 0
+
+
+def _amp_pcm(amp: int, samples: int = 320) -> bytes:
+    return np.full(samples, amp, dtype="<i2").tobytes()
+
+
+def test_multi_lane_asr_isolates_lanes_and_dynamic_lifecycle():
+    from tablelog.asr import MultiLaneASR
+
+    events: list[dict] = []
+    ml = MultiLaneASR(events.append, recognizer_factory=lambda: _LaneFakeRec())
+    ml.set_lanes([("mic", "机主阿明")])
+    run = ml.start(offset=5.0)
+    try:
+        ml.add_lane("uA", "阿杰", clock_offset=5.0)
+        # 两路分别喂不同幅度的声音（模拟两个人同时在说不同的话）
+        for _ in range(25):  # 0.5s 每人
+            ml.feed_lane("uA", _amp_pcm(1000))
+            ml.feed_lane("mic", _amp_pcm(3000))
+        ml.add_lane("uB", "小美", clock_offset=5.6)
+        for _ in range(20):
+            ml.feed_lane("uB", _amp_pcm(6000))
+
+        # 中途成员 uA 离房：应立即把 TA 未落定的末句收尾到「阿杰」，但绝不发会话级 ended
+        ml.remove_lane("uA")
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if any(e.get("type") == "final" and e.get("speaker") == "阿杰" for e in events):
+                break
+            time.sleep(0.03)
+        finals_a = [e for e in events if e.get("type") == "final" and e.get("speaker") == "阿杰"]
+        assert finals_a and all("词" in e["text"] for e in finals_a)
+        assert not any(e.get("type") == "ended" for e in events), "成员离房只收尾该路，不能触发整场停止"
+        assert all(e.get("source_fixed_speaker") is True for e in finals_a)
+        assert all(abs(e["t0"] - 5.0) < 0.5 for e in finals_a), "uA 的时钟应从会话偏移 5s 开始对齐"
+
+        ml.stop(finalize=True)
+        deadline = time.time() + 3.0
+        while time.time() < deadline and not any(e.get("type") == "ended" for e in events):
+            time.sleep(0.03)
+        ended = [e for e in events if e.get("type") == "ended"]
+        assert len(ended) == 1 and ended[0]["run"] == run, "所有路冲刷完只发一次 ended"
+        speakers = {e["speaker"] for e in events if e.get("type") == "final"}
+        assert {"阿杰", "机主阿明", "小美"}.issubset(speakers), f"三条路各自归各自的名字：{speakers}"
+        # 各路文本内容应与音量指纹对应，没有串音轨
+        mic_texts = [e["text"] for e in events if e.get("type") == "final" and e.get("speaker") == "机主阿明"]
+        exp_mic = f"词{int(round(3000 / 32768 * 1000))}"
+        assert mic_texts and all(exp_mic in t for t in mic_texts), mic_texts
+    finally:
+        ml.close()
+
+
+def test_multi_lane_asr_per_lane_backpressure_independent():
+    from tablelog.asr import MultiLaneASR
+
+    ml = MultiLaneASR(lambda _e: None, recognizer_factory=lambda: _LaneFakeRec())
+    try:
+        # 队列背压按路独立统计：feed_lane 本身只入队，通过手动填满 _lane_pending 验证只丢该路
+        with ml._lock:
+            ml._lane_pending["slow_lane"] = 50
+        assert ml.feed_lane("slow_lane", _amp_pcm(1000)) is False
+        assert ml.feed_lane("fast_lane", _amp_pcm(1000)) is True
+        assert ml.dropped_frames == 1
+    finally:
+        ml.close()
+
+
+def test_parallel_lane_capture_join_leave_and_pause():
+    from tablelog import audio
+
+    sources: dict[str, str] = {"u1": "阿杰"}
+    raw: dict[str, bytearray] = {"u1": bytearray()}
+    lock = threading.Lock()
+
+    def pull(k: str, max_b: int) -> bytes:
+        with lock:
+            b = raw.get(k)
+            if not b:
+                return b""
+            out = bytes(b[:max_b])
+            del b[:max_b]
+            return out
+
+    opened: list[tuple[str, str]] = []
+    closed: list[str] = []
+    frames: list[tuple[str, bytes]] = []
+    f_lock = threading.Lock()
+
+    cap = audio.ParallelLaneCapture(
+        list_sources=lambda: dict(sources),
+        pull_source=pull,
+        on_lane_open=lambda k, n: opened.append((k, n)),
+        on_lane_close=lambda k: closed.append(k),
+        on_lane_frame=lambda k, f: (f_lock.acquire(), frames.append((k, f)), f_lock.release()),
+        should_pause=lambda: False,
+    )
+    paused = threading.Event()
+    cap._should_pause = paused.is_set
+    cap.start()
+    try:
+        pcm1 = _amp_pcm(2000, 320)
+        for _ in range(10):
+            with lock:
+                raw["u1"].extend(pcm1)
+            time.sleep(0.02)
+        assert any(k == "u1" for k, _ in opened)
+        with f_lock:
+            u1_frames = [f for k, f in frames if k == "u1"]
+        assert u1_frames and all(len(f) == 640 for f in u1_frames), "分轨采集只输出严格 640B 帧"
+
+        # 中途加人 u2，移除 u1
+        with lock:
+            sources["u2"] = "小美"
+            raw["u2"] = bytearray(pcm1 * 20)
+            sources.pop("u1")
+        time.sleep(0.8)
+        assert any(k == "u2" and n == "小美" for k, n in opened)
+        assert "u1" in closed
+        with f_lock:
+            u2_frames = [f for k, f in frames if k == "u2"]
+        assert u2_frames
+
+        # 暂停期间不出分轨帧
+        paused.set()
+        time.sleep(0.1)
+        with f_lock:
+            before = len(frames)
+        time.sleep(0.2)
+        with f_lock:
+            assert len(frames) == before, "暂停期间 ParallelLaneCapture 不应向识别层推帧"
+    finally:
+        cap.stop()
+        cap.join(timeout=3)
+
+
+def test_session_parallel_mode_end_to_end_state_and_speaker_sort(tmp_path: Path, monkeypatch):
+    from tablelog.asr import MultiLaneASR
+
+    monkeypatch.setattr(models, "missing_asr_files", lambda *a, **k: [])
+    events: list[dict] = []
+    mgr = _make_mgr(tmp_path, events)
+
+    class FakeBridge:
+        def snapshot(self):
+            return {"running": True}
+
+        def devices(self):
+            return [{"id": "oopz:parallel", "name": "Oopz · 全场分轨并行（按昵称自动分人）", "kind": "oopz_parallel", "speaker_name": ""}]
+
+        def parallel_sources(self):
+            return {}
+
+        def pop_member_bytes(self, k, n):
+            return b""
+
+    mgr.oopz = FakeBridge()
+    try:
+        assert mgr._companion_mic_active_locked("oopz:parallel") is False
+        mgr._companion_mic_enabled = True  # 即使开着混麦，分轨模式也不走混麦逻辑
+        mgr.set_parallel_mic(True, "我的昵称")
+        assert mgr.snapshot()["parallel_mic_enabled"] is True and mgr.snapshot()["parallel_mic_name"] == "我的昵称"
+
+        # 注入假并行引擎（走真实 SessionManager 状态机与分段插入逻辑）
+        mgr._asr_parallel = MultiLaneASR(
+            lambda ev: mgr._on_asr_event(ev, engine="parallel"),
+            recognizer_factory=lambda: _LaneFakeRec(),
+        )
+        mgr.start("oopz:parallel")
+        assert mgr.snapshot()["status"] == "recording"
+        assert mgr.snapshot()["source_name"].startswith("Oopz · 全场分轨并行")
+        run_id = mgr._asr_run
+
+        # 模拟机主麦克风与本机并行 lane 出句；再人为乱序塞一条更早 t0 的段落验证按时间轴归并
+        with mgr._lock:
+            mgr._on_asr_event({"type": "final", "run": run_id, "text": "晚一句", "t0": 20.0, "t1": 21.0, "speaker": "阿杰"}, engine="parallel")
+            mgr._on_asr_event({"type": "final", "run": run_id, "text": "早一句", "t0": 10.0, "t1": 11.0, "speaker": "小美"}, engine="parallel")
+            mgr._on_asr_event({"type": "partial", "run": run_id, "text": "机主正在说", "t0": 21.2, "speaker": "我的昵称"}, engine="parallel")
+        segs = mgr.snapshot()["segments"]
+        assert [(s["t0"], s["speaker"]) for s in segs[:2]] == [(10.0, "小美"), (20.0, "阿杰")]
+        assert all(s["source_fixed_speaker"] for s in segs[:2])
+        partial_ev = [e for e in events if e.get("type") == "partial"][-1]
+        assert partial_ev["speaker"] == "我的昵称"
+        assert mgr._active_asr_engine == "parallel"
+
+        # 停止后必须能由单次 ended 收尾回 idle，且录制中禁止改机主声轨开关
+        mgr.stop()
+        assert mgr.snapshot()["status"] in ("stopping", "idle")
+        deadline = time.time() + 4
+        while time.time() < deadline and mgr.snapshot()["status"] != "idle":
+            time.sleep(0.05)
+        assert mgr.snapshot()["status"] == "idle", "并行模式停止后应正常回到 idle"
+
+        # 切回普通示例来源时应切回单路引擎（测试替身验证不串引擎）
+        class _SingleStub:
+            dropped_frames = 0
+
+            def start(self, offset=0.0):
+                return 77
+
+            def stop(self, finalize=True):
+                pass
+
+            def close(self):
+                pass
+
+        mgr._asr_single = _SingleStub()
+        monkeypatch.setattr(mgr, "_make_capture_locked", lambda s, sp: type("C", (), {"start": lambda self: None, "stop": lambda self: None})())
+        mgr.start("demo:trpg")
+        assert mgr._active_asr_engine == "single" and mgr._asr is mgr._asr_single
+    finally:
+        mgr.shutdown()
+
+
+def test_bridge_parallel_sources_and_device_list():
+    from tablelog.oopz.bridge import OopzBridge
+
+    bridge = OopzBridge(credentials_path=Path(tempfile.mkdtemp()) / "c.json")
+    bridge._running = True
+    bridge._self_agora_uid = "999"
+    try:
+        # 虚拟占位 + 真实音轨同时存在时，parallel_sources 只列真实键不重复
+        bridge._add_track("ouid1", active=True, oopz_uid="ouid1", virtual=True)
+        bridge._add_track("123456", active=True, oopz_uid="ouid1", virtual=False)
+        bridge._tracks["123456"]["name"] = "阿杰"
+        bridge._add_track("selfkey", active=True, oopz_uid="u9", virtual=False)
+        bridge._self_agora_uid = "selfkey"
+
+        srcs = bridge.parallel_sources()
+        assert srcs == {"123456": "阿杰"}, srcs
+
+        ids = [d["id"] for d in bridge.devices()]
+        assert "oopz:parallel" in ids and "oopz:mix" in ids
+        pdata = next(d for d in bridge.devices() if d["id"] == "oopz:parallel")
+        assert pdata["kind"] == "oopz_parallel" and pdata["speaker_name"] == ""
+        with pytest.raises(Exception):
+            bridge.capture_for("oopz:parallel", lambda _b: None)
+    finally:
+        bridge.stop()

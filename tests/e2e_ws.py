@@ -438,6 +438,49 @@ def main() -> int:
             local_mgr.shutdown()
 
         c2.close()
+        # 10. Oopz 全场分轨并行核心引擎真模型验证（模拟多成员并发重叠说话 + 中途加入/离房）
+        from tablelog.asr import MultiLaneASR
+
+        ml_events: list[dict] = []
+        ml = MultiLaneASR(ml_events.append)
+
+        def load_pcm(path: str, max_frames: int) -> bytes:
+            import numpy as np
+            from tablelog import audio as _audio
+            x, sr = _audio.read_demo_wav(path)
+            x = _audio.resample_array(x, sr)
+            pcm = np.clip(np.round(x * 32767.0), -32768, 32767).astype("<i2").tobytes()
+            pcm += b"\x00" * ((-len(pcm)) % 640)
+            return pcm[:640 * max_frames].ljust(640 * max_frames, b"\x00")
+
+        # 只读读取仓库 tests/fixtures 示例切片，双路并发重叠同时播放
+        repo_root = Path(__file__).resolve().parents[1]
+        a_pcm = load_pcm(str(repo_root / "tests/fixtures/0.wav"), 450)
+        b_pcm = (load_pcm(str(repo_root / "tests/fixtures/1.wav"), 450) + load_pcm(str(repo_root / "tests/fixtures/2.wav"), 450))[:640 * 450].ljust(640 * 450, b"\x00")
+        ml.set_lanes([])
+        ml.start(offset=0.0)
+        ml.add_lane("A", "成员甲", 0.0)
+        ml.add_lane("B", "成员乙", 0.0)
+        t_start = time.time()
+        for i in range(450):  # 1x 实时并发喂 9 秒双路重叠语音
+            ml.feed_lane("A", a_pcm[i * 640:(i + 1) * 640])
+            ml.feed_lane("B", b_pcm[i * 640:(i + 1) * 640])
+            target = t_start + (i + 1) * 0.02
+            if target > time.time():
+                time.sleep(target - time.time())
+        ml.stop(finalize=True)
+        deadline = time.time() + 10
+        while time.time() < deadline and not any(e.get("type") == "ended" for e in ml_events):
+            time.sleep(0.05)
+        ml.close()
+        ml_finals = [e for e in ml_events if e.get("type") == "final"]
+        ml_ended = [e for e in ml_events if e.get("type") == "ended"]
+        assert ml.dropped_frames == 0 and len(ml_ended) == 1, f"并行识别应 0 丢帧且只回一次 ended：{ml.dropped_frames}, {ml_ended}"
+        spk_set = {e["speaker"] for e in ml_finals}
+        assert {"成员甲", "成员乙"}.issubset(spk_set), f"两路并发应分别归到各自名字：{spk_set}"
+        assert all(e.get("source_fixed_speaker") for e in ml_finals), "并行分轨段落必须标记固定归属防声纹覆盖"
+        print("[OK] 全场分轨并行真模型：两路重叠同时说话各自归名、0 丢帧、单次 ended")
+
         print("\n🎉 E2E 全部验收断言通过！")
         return 0
     except Exception as exc:

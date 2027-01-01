@@ -661,3 +661,172 @@ class DualMixCapture(BaseCapture):
             except Exception:
                 pass
         self._drain()
+
+
+class ParallelLaneCapture(BaseCapture):
+    """Oopz 按人分轨采集器：按 20ms 节拍为每位成员从各自队列切出独立 640B 帧（不混音）。
+
+    - 每位成员一条字节缓冲，节奏与 CadenceCapture 对齐（网络抖动不动插零、持续无声补零驱动端点）；
+      这样每位成员的识别时钟都随墙钟推进，不同人的段落时间戳可直接比较合并；
+    - 每 0.5s 同步一次频道成员：新进成员回调 `on_lane_open(key, name)`，离开成员回调 `on_lane_close(key)`；
+      成员昵称更新时通过重复 `on_lane_open` 把新名字同步给识别层；
+    - 暂停时排空各队列积压、不出帧，恢复后不回放暂停期旧声音；
+    - 可选挂载一路本机麦克风子采集（机主独立声道），随本采集器一起启停与暂停。
+    """
+
+    def __init__(self, list_sources: Callable[[], dict[str, str]],
+                 pull_source: Callable[[str, int], bytes],
+                 on_lane_frame: Callable[[str, bytes], None],
+                 on_lane_open: Callable[[str, str], None],
+                 on_lane_close: Callable[[str], None],
+                 on_level: LevelFn | None = None, on_error: ErrorFn | None = None,
+                 should_pause: Callable[[], bool] | None = None) -> None:
+        super().__init__()
+        self.name = "tablelog-parallel-lanes"
+        self._list_sources = list_sources
+        self._pull_source = pull_source
+        self._on_lane_frame = on_lane_frame
+        self._on_lane_open = on_lane_open
+        self._on_lane_close = on_lane_close
+        self._on_level = on_level
+        self._on_error = on_error
+        self._should_pause = should_pause or (lambda: False)
+        self._mic_cap = None
+
+    def attach_mic(self, mic_cap) -> None:
+        self._mic_cap = mic_cap
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        if self._mic_cap is not None:
+            try:
+                self._mic_cap.stop()
+                if hasattr(self._mic_cap, "join"):
+                    self._mic_cap.join(timeout=1.5)
+            except Exception:
+                pass
+
+    def run(self) -> None:
+        if self._mic_cap is not None:
+            try:
+                self._mic_cap.start()
+            except Exception as exc:
+                if self._on_error:
+                    self._on_error(f"机主麦克风启动失败：{exc}")
+                self.stop()
+                return
+        try:
+            fb = config.FRAME_BYTES
+            max_buf = fb * 100  # 2 秒上限
+            step_s = config.FRAME_MS / 1000.0
+            bufs: dict[str, bytearray] = {}
+            underrun: dict[str, int] = {}
+            last_names: dict[str, str] = {}
+            next_tick = time.monotonic()
+            last_sync = 0.0
+            last_level = 0.0
+
+            while not self._stop_evt.is_set():
+                if self._should_pause():
+                    for k in list(bufs.keys()):
+                        bufs[k].clear()
+                        underrun[k] = 0
+                    # 尽量排空桥下积压的旧音频，避免恢复时把暂停前的旧话回放出来
+                    for k in list(bufs.keys()):
+                        for _ in range(4):
+                            try:
+                                got = self._pull_source(k, fb * 100)
+                            except Exception:
+                                break
+                            if not got:
+                                break
+                    next_tick = time.monotonic()
+                    self._stop_evt.wait(0.02)
+                    continue
+
+                now = time.monotonic()
+                if last_sync == 0.0 or now - last_sync >= 0.5:
+                    last_sync = now
+                    try:
+                        sources = dict(self._list_sources() or {})
+                    except Exception:
+                        sources = {}
+                    for k, name in sources.items():
+                        if k not in bufs:
+                            bufs[k] = bytearray()
+                            underrun[k] = 0
+                            try:
+                                self._on_lane_open(k, name)
+                            except Exception:
+                                pass
+                            last_names[k] = name
+                        elif name and name != last_names.get(k):
+                            last_names[k] = name
+                            try:
+                                self._on_lane_open(k, name)
+                            except Exception:
+                                pass
+                    for k in list(bufs.keys()):
+                        if k not in sources:
+                            try:
+                                self._on_lane_close(k)
+                            except Exception:
+                                pass
+                            bufs.pop(k, None)
+                            underrun.pop(k, None)
+                            last_names.pop(k, None)
+
+                max_ui = 0.0
+                for k, buf in list(bufs.items()):
+                    more = b""
+                    try:
+                        more = self._pull_source(k, fb * 2) or b""
+                    except Exception:
+                        more = b""
+                    if more:
+                        buf.extend(more)
+                        if len(buf) > max_buf:
+                            del buf[: len(buf) - max_buf]
+
+                    emitted: bytes | None = None
+                    if len(buf) >= fb:
+                        emitted = bytes(buf[:fb])
+                        del buf[:fb]
+                        underrun[k] = 0
+                    elif more:
+                        underrun[k] = 0
+                    else:
+                        underrun[k] = underrun.get(k, 0) + 1
+                        if underrun[k] >= 3:
+                            have = len(buf)
+                            emitted = bytes(buf) + b"\x00" * (fb - have)
+                            buf.clear()
+
+                    if emitted is not None and not self._stop_evt.is_set():
+                        try:
+                            self._on_lane_frame(k, emitted)
+                        except Exception:
+                            pass
+                        ui, _, _ = pcm_level_and_energy(emitted)
+                        if ui > max_ui:
+                            max_ui = ui
+
+                if self._on_level and time.monotonic() - last_level >= 0.1:
+                    last_level = time.monotonic()
+                    self._on_level(max_ui)
+
+                next_tick += step_s
+                wait = next_tick - time.monotonic()
+                if wait > 0:
+                    self._stop_evt.wait(wait)
+                elif wait < -0.2:
+                    next_tick = time.monotonic()
+        except Exception as exc:
+            if self._on_error and not self._stop_evt.is_set():
+                self._on_error(str(exc))
+        finally:
+            if self._mic_cap is not None:
+                try:
+                    self._mic_cap.stop()
+                except Exception:
+                    pass
