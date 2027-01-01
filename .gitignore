@@ -6,10 +6,12 @@ __pycache__/
 
 # 虚拟环境
 .venv/
+.venv-gpu/
 venv/
 
 # 模型权重（首次运行自动下载，体积大不入库）
 models/
+models_offline/
 
 # 用户数据与隐私文件（绝不入库）
 sessions/

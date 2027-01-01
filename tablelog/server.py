@@ -20,7 +20,7 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import APP_FULL_NAME, __version__, archive, config, exporter, models, recorder
+from . import APP_FULL_NAME, __version__, archive, config, exporter, models, recorder, retranscribe as rt_mod
 from .oopz.bridge import OopzBridge
 from .session import DEFAULT_SPEAKERS, SessionManager, StartCancelled, list_sessions
 
@@ -154,6 +154,12 @@ def create_app(session: SessionManager | None = None, oopz_bridge: OopzBridge | 
         app.state.session = mgr
         app.state.oopz = oopz_bridge if oopz_bridge is not None else mgr.oopz
         yield
+        rt_mgr = getattr(app.state, "retranscribe", None)
+        if rt_mgr is not None:
+            try:
+                rt_mgr.cancel()
+            except Exception:
+                pass
         if own_session:
             mgr.shutdown()
         else:
@@ -173,6 +179,8 @@ def create_app(session: SessionManager | None = None, oopz_bridge: OopzBridge | 
             "sessions": list_sessions(mgr.sessions_dir),
             "model": models.asr_status(mgr.models_dir),
             "vp_model": models.vp_model_status(mgr.models_dir),
+            "refine_models": models.all_refine_models_status(),
+            "refine_model_id": getattr(mgr, "_refine_model_id", models.DEFAULT_REFINE_MODEL_ID),
             "download": models.download_state(),
             "oopz": bridge.snapshot() if bridge is not None else {},
             "speakers_default": list(DEFAULT_SPEAKERS),
@@ -195,9 +203,11 @@ def create_app(session: SessionManager | None = None, oopz_bridge: OopzBridge | 
                 except Exception:
                     pass
                 hub.broadcast_threadsafe({
-                    "type": "model_done", "result": result,
+                    "type": "model_done", "kind": kind, "result": result,
                     "model": models.asr_status(models_dir),
                     "vp_model": models.vp_model_status(models_dir),
+                    "refine_models": models.all_refine_models_status(),
+                    "refine_model_id": getattr(mgr, "_refine_model_id", models.DEFAULT_REFINE_MODEL_ID),
                     "voiceprints": mgr.vp.status(),
                 })
             except Exception as exc:
@@ -282,16 +292,30 @@ def create_app(session: SessionManager | None = None, oopz_bridge: OopzBridge | 
                 devs = await asyncio.to_thread(mgr.refresh_devices)
                 hub.broadcast({"type": "devices", "devices": devs})
             elif action == "verify_models":
-                res = await asyncio.to_thread(models.verify_all, mgr.models_dir)
+                vkind = str(cmd.get("kind") or "")
+                if vkind == "refine":
+                    res = await asyncio.to_thread(models.verify_refine_models, getattr(mgr, "_refine_model_id", None))
+                    hub.broadcast({
+                        "type": "models_verified", "kind": "refine", "files": res,
+                        "refine_models": models.all_refine_models_status(),
+                    })
+                else:
+                    res = await asyncio.to_thread(models.verify_all, mgr.models_dir)
+                    hub.broadcast({
+                        "type": "models_verified", "files": res,
+                        "model": models.asr_status(mgr.models_dir),
+                        "vp_model": models.vp_model_status(mgr.models_dir),
+                    })
+            elif action == "set_refine_model":
+                mid = await asyncio.to_thread(mgr.set_refine_model, str(cmd.get("model_id") or ""))
                 hub.broadcast({
-                    "type": "models_verified", "files": res,
-                    "model": models.asr_status(mgr.models_dir),
-                    "vp_model": models.vp_model_status(mgr.models_dir),
+                    "type": "refine_model_changed", "refine_model_id": mid,
+                    "refine_models": models.all_refine_models_status(),
                 })
             elif action == "download_models":
                 kind = str(cmd.get("kind") or "all")
-                if kind not in ("asr", "vp", "all"):
-                    raise ValueError("模型下载类型只能是 asr / vp / all")
+                if kind not in ("asr", "vp", "all", "refine"):
+                    raise ValueError("模型下载类型只能是 asr / vp / all / refine")
                 if _start_model_download(kind, hub, mgr):
                     await asyncio.sleep(0.05)
                 if ws is not None:
@@ -395,6 +419,96 @@ def create_app(session: SessionManager | None = None, oopz_bridge: OopzBridge | 
             dl_name = f"{stem}-{suffix}.wav"
         # FileResponse 原生支持 HTTP Range，浏览器 <audio> 可直接拖动进度条；关闭期间录到一半的 WAV 也可正常播放
         return FileResponse(path, media_type="audio/wav", filename=dl_name)
+
+    # ---------------- 离线精修重转 ----------------
+    def _get_rt() -> rt_mod.RetranscribeManager:
+        inst = getattr(app.state, "retranscribe", None)
+        if inst is None:
+            mgr: SessionManager = app.state.session
+            inst = rt_mod.RetranscribeManager(sessions_dir=mgr.sessions_dir, vp_engine=getattr(mgr, "vp", None))
+            app.state.retranscribe = inst
+        return inst
+
+    @app.get("/api/retranscribe/env")
+    async def api_retranscribe_env():
+        info = await asyncio.to_thread(_get_rt().environment_status)
+        active_id = getattr(app.state.session, "_refine_model_id", models.DEFAULT_REFINE_MODEL_ID)
+        info["active_model_id"] = active_id
+        info["active_model_name"] = models.refine_model_status(active_id, verify_hash=False)["name"]
+        info["refine_models"] = await asyncio.to_thread(models.all_refine_models_status)
+        return JSONResponse(info)
+
+    @app.get("/api/retranscribe/status")
+    async def api_retranscribe_status(file: str = ""):
+        try:
+            st = await asyncio.to_thread(_get_rt().status, file or None)
+            suggestions = []
+            if file:
+                suggestions = await asyncio.to_thread(_get_rt().hotword_suggestions, file)
+            return JSONResponse({"task": st, "suggestions": suggestions})
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    @app.get("/api/retranscribe/result")
+    async def api_retranscribe_result(file: str):
+        try:
+            doc = await asyncio.to_thread(_get_rt().get_result, file)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if doc is None:
+            # 204 No Content：查询尚无精修稿属正常业务探测，避免浏览器自动打 console.error 404 污染控制台
+            return Response(status_code=204)
+        return JSONResponse(doc)
+
+    @app.get("/api/retranscribe/markdown")
+    async def api_retranscribe_markdown(file: str):
+        try:
+            body, disp = await asyncio.to_thread(_get_rt().markdown_bytes, file)
+        except FileNotFoundError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return Response(body, media_type="text/markdown; charset=utf-8", headers={"Content-Disposition": disp})
+
+    @app.post("/api/retranscribe/start")
+    async def api_retranscribe_start(request: Request):
+        if not is_allowed_origin(request.headers.get("origin"), host, port):
+            return JSONResponse({"error": "禁止跨站触发精修任务"}, status_code=403)
+        try:
+            payload = await request.json()
+        except Exception:
+            return JSONResponse({"error": "请求体必须是 JSON"}, status_code=400)
+        file = str(payload.get("file") or "")
+        hotwords = str(payload.get("hotwords") or "")
+        provider = str(payload.get("provider") or "cuda")
+        try:
+            st = await asyncio.to_thread(_get_rt().start, file, hotwords, provider)
+            return JSONResponse({"task": st})
+        except (ValueError, RuntimeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except Exception as exc:
+            return JSONResponse({"error": f"启动精修失败：{exc}"}, status_code=500)
+
+    @app.post("/api/retranscribe/cancel")
+    async def api_retranscribe_cancel(request: Request):
+        if not is_allowed_origin(request.headers.get("origin"), host, port):
+            return JSONResponse({"error": "禁止跨站取消精修任务"}, status_code=403)
+        file = ""
+        try:
+            payload = await request.json()
+            file = str(payload.get("file") or "")
+        except Exception:
+            pass
+        ok = await asyncio.to_thread(_get_rt().cancel, file or None)
+        return JSONResponse({"ok": ok})
+
+    @app.post("/api/retranscribe/download_model")
+    async def api_retranscribe_download_model(request: Request):
+        """兼容入口：统一走「模型与识别引擎」的全局模型下载通道，进度在模型面板实时可见。"""
+        if not is_allowed_origin(request.headers.get("origin"), host, port):
+            return JSONResponse({"error": "禁止跨站触发模型下载"}, status_code=403)
+        started = _start_model_download("refine", app.state.hub, app.state.session)
+        return JSONResponse({"ok": True, "started": started})
 
     @app.get("/api/models/download")
     async def api_model_download_status():

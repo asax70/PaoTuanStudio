@@ -106,7 +106,7 @@ def main() -> int:
 
     print("=" * 58)
     print(f"  {config.APP_FULL_NAME}  v{config.__version__}")
-    print("  本地离线 · 纯内存识别 · 磁盘只存文本，不存录音")
+    print("  本地离线识别 · 原录音默认本地保存可关")
     print("=" * 58)
 
     # 启动备份统一由服务 lifespan 执行一次（覆盖 sessions/*.json 与当前声纹库文件，滚动保留多份），
@@ -124,7 +124,7 @@ def main() -> int:
 
     app = create_app(host=args.host, port=port)
     print(f"\n  工作台地址：{url}")
-    print("  音频只在本机内存中流转；关闭本窗口或按 Ctrl+C 结束服务。\n")
+    print("  识别与声纹均在本机离线处理；关闭本窗口或按 Ctrl+C 结束服务。\n")
 
     if not args.no_browser:
         def _open():

@@ -26,6 +26,8 @@
     sessions: [],
     model: { ready: false, missing: [] },
     vpModel: {},
+    refineModels: [],
+    refineModelId: "qwen3_asr_1.7b",
     download: {},
     oopz: {},
     partial: { text: "", t0: 0, speaker: "" },
@@ -38,6 +40,7 @@
     modalIsOpen: false,
     popoverIsOpen: false,
     modelDrawerOpen: false,
+    refineDrawerOpen: false,
     modelSearch: "",
     modelCat: "all",
     modelStarredOnly: false,
@@ -270,6 +273,8 @@
       S.sessions = m.sessions || [];
       S.model = m.model || { ready: false };
       S.vpModel = m.vp_model || {};
+      S.refineModels = m.refine_models || [];
+      S.refineModelId = m.refine_model_id || (S.state && S.state.refine_model_id) || "qwen3_asr_1.7b";
       S.download = m.download || {};
       S.oopz = m.oopz || {};
       S.partial = { text: S.state.partial || "", t0: S.state.partial_t0 || 0, speaker: S.state.current_speaker || "" };
@@ -296,6 +301,7 @@
         if (m.parallel_mic_enabled !== undefined) S.state.parallel_mic_enabled = m.parallel_mic_enabled;
         if (m.parallel_mic_name !== undefined) S.state.parallel_mic_name = m.parallel_mic_name;
         if (m.save_audio_enabled !== undefined) S.state.save_audio_enabled = m.save_audio_enabled;
+        if (m.refine_model_id !== undefined) S.refineModelId = m.refine_model_id;
         if (m.audio !== undefined) S.state.audio = m.audio;
         if (m.vp_live !== undefined) S.vpLiveJob = m.vp_live;
         S.lastStatusAt = Date.now();
@@ -411,9 +417,11 @@
       case "model_done":
         S.model = m.model || S.model;
         S.vpModel = m.vp_model || S.vpModel;
+        if (m.refine_models) S.refineModels = m.refine_models;
+        if (m.refine_model_id) S.refineModelId = m.refine_model_id;
         if (m.voiceprints && S.state) S.state.voiceprints = m.voiceprints;
         S.download = { running: false, phase: "done" };
-        toast("模型下载并校验完成，现在可以离线识别了");
+        toast(m.kind === "refine" ? "离线精修模型下载并校验完成，现在可以在历史记录点「精修」使用了" : "模型下载并校验完成，现在可以离线识别了");
         renderEngineCard();
         renderVoiceprintPanel();
         if (S.modelDrawerOpen) renderModelCards();
@@ -424,9 +432,16 @@
         renderEngineCard();
         if (S.modelDrawerOpen) renderModelCards();
         break;
+      case "refine_model_changed":
+        if (m.refine_model_id) S.refineModelId = m.refine_model_id;
+        if (m.refine_models) S.refineModels = m.refine_models;
+        if (S.modelDrawerOpen) renderModelCards();
+        if (S.refineDrawerOpen && S._refineTarget && $("refineEnvBar")) refreshRefineInitial(S._refineTarget);
+        break;
       case "models_verified":
         if (m.model) S.model = m.model;
         if (m.vp_model) S.vpModel = m.vp_model;
+        if (m.refine_models) S.refineModels = m.refine_models;
         {
           const files = m.files || {};
           const bad = Object.keys(files).filter((k) => !files[k]);
@@ -1285,7 +1300,7 @@
     const ready = !!(S.model && S.model.ready);
     $("engineName").textContent = ready ? "离线流式语音识别" : "语音模型未就绪";
     const dl = S.download || {};
-    if (dl.running) {
+    if (dl.running && dl.kind !== "refine") {
       const total = dl.total || 1;
       const pct = Math.min(100, Math.round((dl.done || 0) / total * 100));
       $("engineSub").textContent = `模型下载中 ${pct}%（${dl.file || ""}）`;
@@ -1305,7 +1320,9 @@
   function modelProgressText(kind) {
     const dl = S.download || {};
     if (!dl.running) return "";
-    if (dl.kind && dl.kind !== "all" && dl.kind !== kind) return "";
+    const card = modelCardsData().find((x) => x.id === kind);
+    const matchKind = card ? (card.kind || card.id) : kind;
+    if (dl.kind && dl.kind !== "all" && dl.kind !== matchKind) return "";
     const total = dl.total || 1;
     const pct = Math.min(100, Math.round((dl.done || 0) / total * 100));
     return `下载中 ${pct}%${dl.file ? "（" + dl.file + "）" : ""}`;
@@ -1345,7 +1362,39 @@
         dir: v.dir || m.dir || "models/",
         urls: v.urls || [],
       },
+      ...refineModelCardsData(),
     ];
+  }
+
+  function refineModelCardsData() {
+    const list = (Array.isArray(S.refineModels) && S.refineModels.length) ? S.refineModels : [{
+      id: "qwen3_asr_1.7b", name: "Qwen3-ASR-1.7B 离线精修", slug: "qwen3-asr-1.7b-int8-offline-refine",
+      ready: false, size_label: "2.5 GB", total_bytes: 2455671436, dir: "models_offline/", files: [], urls: [],
+    }];
+    return list.map((rm) => {
+      const sz = rm.size_label || "2.5 GB";
+      return {
+        id: "refine:" + rm.id,
+        modelId: rm.id,
+        isRefine: true,
+        refineActive: rm.id === S.refineModelId,
+        cat: "refine", catLabel: "精修重转", featured: true, kind: "refine",
+        name: rm.name || "Qwen3-ASR-1.7B 离线精修",
+        slug: rm.slug || "qwen3-asr-1.7b-int8-offline-refine",
+        ready: !!rm.ready,
+        desc: "高精度离线语音识别大模型（int8），专门用于跑完后对已保存的原录音做事后精修重转；不参与实时听写，不影响实时出字延迟。",
+        costLine: "本地离线推理 · 支持 GPU（CUDA）加速与 CPU 回退 · 免费 ¥0.00（可选增强，不装不影响实时转写）",
+        specLine: rm.ready
+          ? `模型已就绪 · 共 ${sz}（int8 量化） · ${rm.id === S.refineModelId ? "当前默认精修模型" : "点击卡片设为默认精修模型"}`
+          : `模型待下载 · 共需约 ${sz}（下载后可用于高精度事后精修）`,
+        versionLine: "能力：中英混说 / 多方言口音 · 专有名词热词 · 分轨按人识别",
+        details: "使用方式：下载就绪后，在「历史记录」对应场次点击「精修」（或在「导出」页点「离线精修重转」）即可调用。若录音来自「Oopz 全场分轨并行」，会按每位成员的独立音轨分别识别并直接锁定本人昵称；若为混音录音则自动匹配已注册的声纹库。GPU 推理使用独立环境 .venv-gpu（显存约 4.2 GB），异常时自动回退 CPU；模型文件与运行环境相互独立，不改动实时转写环境。点击本卡片可将其设为默认精修模型。无需提前配置运行环境：下载模型后即可直接精修——未配置独立 .venv-gpu 时自动使用软件内置 Python 环境以 CPU 模式识别（约 2 倍实时），配置 .venv-gpu 后自动启用 CUDA GPU 加速。",
+        files: (rm.files || []).map((f) => ({ name: f.name, size: f.size, ready: !!f.ready })),
+        dir: rm.dir || "models_offline/",
+        urls: rm.urls || [],
+        sizeLabel: sz,
+      };
+    });
   }
 
   function starredModels() {
@@ -1360,6 +1409,7 @@
       if (S.modelStarredOnly && !stars.includes(m.id)) return false;
       if (S.modelCat === "asr" && m.cat !== "asr") return false;
       if (S.modelCat === "vp" && m.cat !== "vp") return false;
+      if (S.modelCat === "refine" && m.cat !== "refine") return false;
       if (S.modelCat === "featured" && !m.featured && !stars.includes(m.id)) return false;
       if (q) {
         const hay = `${m.name} ${m.slug} ${m.desc} ${m.catLabel}`.toLowerCase();
@@ -1393,6 +1443,7 @@
             <div class="m-card-title-row">
               <span class="m-card-title">${esc(m.name)}</span>
               <span class="m-badge ${m.ready ? "ready" : "missing"}">${m.ready ? "已就绪" : "未就绪"}</span>
+              ${m.isRefine && m.refineActive ? `<span class="m-badge refine-pick">当前精修</span>` : ""}
             </div>
             <div class="m-card-subtitle" title="${esc(m.slug)}">${esc(m.slug)}</div>
           </div>
@@ -1417,7 +1468,7 @@
           ${filesHtml}
           ${urlsHtml}
           <div class="m-exp-actions">
-            <button class="btn btn-sm primary" type="button" data-mact="download">${m.ready ? "重新下载 / 补齐缺失文件" : (m.kind === "vp" ? "下载声纹模型（约 27 MB）" : "下载语音模型（约 189 MB）")}</button>
+            <button class="btn btn-sm primary" type="button" data-mact="download">${m.ready ? "重新下载 / 补齐缺失文件" : (m.kind === "refine" ? `下载精修模型（约 ${m.sizeLabel || "2.5 GB"}）` : (m.kind === "vp" ? "下载声纹模型（约 27 MB）" : "下载语音模型（约 189 MB）"))}</button>
             <button class="btn btn-sm" type="button" data-mact="verify">SHA-256 全量校验</button>
           </div>
         </div>
@@ -1458,6 +1509,24 @@
   function selectModelCard(id) {
     S.modelSelected = id;
     setPref("selectedModelId", id);
+    const m = modelCardsData().find((x) => x.id === id);
+    if (m && m.isRefine && m.modelId) {
+      if (S.refineModelId !== m.modelId) {
+        S.refineModelId = m.modelId;
+        send({ cmd: "set_refine_model", model_id: m.modelId });
+        toast(m.ready ? `已设为默认精修模型：${m.name}` : `已选择 ${m.name} 作为默认精修模型（尚未下载，点下载按钮获取）`);
+      }
+      document.querySelectorAll("#modelCardsList .m-card[data-mid^='refine:']").forEach((el) => {
+        const mm = modelCardsData().find((x) => x.id === el.dataset.mid);
+        const badgeWrap = el.querySelector(".m-card-title-row");
+        if (!badgeWrap) return;
+        const oldPick = badgeWrap.querySelector(".m-badge.refine-pick");
+        if (oldPick) oldPick.remove();
+        if (mm && mm.refineActive) {
+          badgeWrap.insertAdjacentHTML("beforeend", `<span class="m-badge refine-pick">当前精修</span>`);
+        }
+      });
+    }
     document.querySelectorAll("#modelCardsList .m-card").forEach((el) => {
       el.classList.toggle("selected", el.dataset.mid === id);
     });
@@ -1491,18 +1560,29 @@
     ta.remove();
   }
 
-  function openModelDrawer() {
+  function openModelDrawer(initialCat, focusCardId) {
     closeModal();
+    closeRefineDrawer();
     closePopover();
     closeDrawers();
     S.modelDrawerOpen = true;
     S.modelSearch = "";
-    S.modelCat = "all";
+    S.modelCat = initialCat || "all";
     S.modelStarredOnly = false;
     $("modelSearchInput").value = "";
+    if (focusCardId) {
+      S.modelSelected = focusCardId;
+      S.modelExpanded[focusCardId] = true;
+    }
     $("modelDrawerBackdrop").hidden = false;
     $("modelDrawer").hidden = false;
     renderModelCards();
+    if (focusCardId) {
+      setTimeout(() => {
+        const el = document.querySelector(`#modelCardsList .m-card[data-mid="${focusCardId}"]`);
+        if (el) el.scrollIntoView({ block: "center", behavior: "smooth" });
+      }, 80);
+    }
     lakeUiStateChanged();
     if (window.innerWidth > 880) {
       setTimeout(() => { if (S.modelDrawerOpen) $("modelSearchInput").focus(); }, 60);
@@ -1534,9 +1614,11 @@
         S.modelExpanded[id] = true;
         renderModelCards();
         send({ cmd: "download_models", kind: m.kind });
-        toast(m.ready ? `已提交 ${m.name} 补齐/更新任务（按 SHA-256 跳过完好文件）` : `已开始下载 ${m.name}，进度实时显示在卡片中`);
+        toast(m.ready
+          ? `已提交 ${m.name} 补齐/更新任务（按 SHA-256 跳过完好文件）`
+          : `已开始下载 ${m.name}${m.kind === "refine" ? "（约 2.5 GB，支持断点续传）" : ""}，进度实时显示在卡片中`);
       } else if (act === "verify") {
-        send({ cmd: "verify_models" });
+        send({ cmd: "verify_models", kind: m.kind });
         toast("正在后台计算模型文件 SHA-256，请稍候…");
       } else if (act === "expand") {
         S.modelExpanded[id] = !S.modelExpanded[id];
@@ -1862,6 +1944,248 @@
     }
   }
 
+  // ================================================================ 离线精修重转
+  function fmtShortMin(sec) {
+    const s = Math.max(0, Math.floor(Number(sec || 0)));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
+    const pad = (x) => String(x).padStart(2, "0");
+    return h ? `${h}:${pad(m)}:${pad(ss)}` : `${pad(m)}:${pad(ss)}`;
+  }
+
+  function stopRefinePoll() {
+    if (S._refinePollTimer) {
+      clearInterval(S._refinePollTimer);
+      S._refinePollTimer = null;
+    }
+  }
+
+  function openRefineDrawer(file) {
+    if (!file) return;
+    closeModal();
+    closeModelDrawer();
+    closeDrawers();
+    closePopover();
+    S._refineTarget = file;
+    S._refineLastRenderedText = "";
+    stopRefinePoll();
+    const item = (S.sessions || []).find((x) => x.file === file);
+    const label = item && item.title ? `${item.title}（${file}）` : file;
+    $("refineTargetDesc").textContent = `目标场次：${label}`;
+    $("refineHotwords").value = "";
+    $("refineProgWrap").hidden = true;
+    $("refineResultWrap").hidden = true;
+    $("refineResultList").innerHTML = "";
+    $("refineResultMeta").textContent = "";
+    setRefineRunningUI(false);
+    S.refineDrawerOpen = true;
+    $("refineDrawerBackdrop").hidden = false;
+    $("refineDrawer").hidden = false;
+    $("refineDrawerBody").scrollTop = 0;
+    lakeUiStateChanged();
+    refreshRefineInitial(file);
+  }
+
+  function closeRefineDrawer() {
+    if (!S.refineDrawerOpen) return;
+    S.refineDrawerOpen = false;
+    $("refineDrawerBackdrop").hidden = true;
+    $("refineDrawer").hidden = true;
+    lakeUiStateChanged();
+  }
+
+  async function refreshRefineInitial(file) {
+    try {
+      const [envResp, stResp] = await Promise.all([
+        fetch("/api/retranscribe/env").then((r) => r.json()),
+        fetch(`/api/retranscribe/status?file=${encodeURIComponent(file)}`).then((r) => r.json()),
+      ]);
+      if (S._refineTarget !== file) return;
+      const envBar = $("refineEnvBar");
+      if (!envBar) return;
+      envBar.classList.add("ok");
+      if (envResp.active_model_id) S.refineModelId = envResp.active_model_id;
+      if (Array.isArray(envResp.refine_models)) S.refineModels = envResp.refine_models;
+      const activeId = S.refineModelId || "qwen3_asr_1.7b";
+      const rm = (S.refineModels || []).find((x) => x.id === activeId) || { name: "Qwen3-ASR-1.7B 离线精修", ready: envResp.model_ready };
+      const modelOk = rm.ready !== undefined ? !!rm.ready : !!envResp.model_ready;
+      const envNote = envResp.gpu_env_ready ? "GPU 加速环境就绪（CUDA）" : "内置环境 CPU 模式（无需额外配置即可精修）";
+      let envHtml;
+      if (modelOk) {
+        envHtml = `<span>当前精修模型：<b>${esc(rm.name)}</b>（已就绪） · ${esc(envNote)}</span>` +
+          `<button class="btn btn-sm" id="btnRefineManageModel" type="button">模型管理</button>`;
+      } else {
+        envHtml = `<span>当前精修模型：<b>${esc(rm.name)}</b> 尚未下载完整（需约 ${esc(rm.size_label || "2.5 GB")}）</span>` +
+          `<button class="btn btn-sm primary" id="btnRefineManageModel" type="button">前往模型面板下载</button>`;
+      }
+      envBar.innerHTML = envHtml;
+      const manageBtn = $("btnRefineManageModel");
+      if (manageBtn) {
+        manageBtn.addEventListener("click", () => {
+          closeRefineDrawer();
+          openModelDrawer("refine", "refine:" + activeId);
+          if (!modelOk) toast("点击精修模型卡片上的下载图标即可下载，进度实时显示在卡片中");
+        });
+      }
+      const provSel = $("refineProvider");
+      if (provSel) {
+        const cudaOpt = provSel.querySelector('option[value="cuda"]');
+        if (envResp.gpu_env_ready) {
+          if (cudaOpt) { cudaOpt.disabled = false; cudaOpt.textContent = "GPU（CUDA 加速，推荐）"; }
+          if (provSel.dataset.gpuAvail !== "1") { provSel.value = "cuda"; provSel.dataset.gpuAvail = "1"; }
+        } else {
+          if (cudaOpt) { cudaOpt.disabled = true; cudaOpt.textContent = "GPU（配置 .venv-gpu 后可用）"; }
+          provSel.value = "cpu";
+          provSel.dataset.gpuAvail = "0";
+        }
+      }
+      const hwInput = $("refineHotwords");
+      if (hwInput && !hwInput.value && Array.isArray(stResp.suggestions) && stResp.suggestions.length) {
+        hwInput.value = stResp.suggestions.join(", ");
+      }
+      const task = stResp.task || {};
+      if (task.status === "running") {
+        S._refineRunningFile = file;
+        setRefineRunningUI(true);
+        updateRefineProgressUI(task);
+        startRefinePoll();
+      } else {
+        setRefineRunningUI(false);
+        if (task.status === "error" || task.status === "cancelled") {
+          $("refineProgWrap").hidden = false;
+          $("refineProgText").textContent = task.message || "";
+        }
+        loadRefineResultIfAny(file);
+      }
+    } catch (e) {
+      const envBar = $("refineEnvBar");
+      if (envBar) envBar.textContent = "环境状态查询失败：" + e;
+    }
+  }
+
+  function setRefineRunningUI(running) {
+    const st = $("btnRefineStart"), ca = $("btnRefineCancel"), pr = $("refineProvider");
+    if (st) { st.disabled = running; st.textContent = running ? "精修进行中..." : "开始精修重转"; }
+    if (ca) ca.hidden = !running;
+    if (pr) pr.disabled = running;
+  }
+
+  function updateRefineProgressUI(task) {
+    const wrap = $("refineProgWrap"), fill = $("refineBarFill"), txt = $("refineProgText");
+    if (!wrap || !fill || !txt) return;
+    wrap.hidden = false;
+    const pct = Math.max(0, Math.min(100, Math.round(Number(task.progress || 0) * 100)));
+    fill.style.width = pct + "%";
+    const segInfo = task.total_segments ? `（${task.done_segments || 0}/${task.total_segments} 句）` : "";
+    txt.textContent = `${task.message || "处理中..."} ${segInfo} ${pct}%`;
+  }
+
+  async function startRefineJob() {
+    const file = S._refineTarget;
+    if (!file) return;
+    const hotwords = $("refineHotwords") ? $("refineHotwords").value : "";
+    const provider = $("refineProvider") ? $("refineProvider").value : "cuda";
+    try {
+      const resp = await fetch("/api/retranscribe/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file, hotwords, provider }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || data.error) {
+        toast(data.error || "启动精修失败", "error");
+        return;
+      }
+      S._refineRunningFile = file;
+      setRefineRunningUI(true);
+      updateRefineProgressUI(data.task || { progress: 0, message: "正在启动..." });
+      startRefinePoll();
+    } catch (e) {
+      toast("启动请求失败：" + e, "error");
+    }
+  }
+
+  async function cancelRefineJob() {
+    if (!S._refineTarget) return;
+    try {
+      await fetch("/api/retranscribe/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file: S._refineTarget }),
+      });
+    } catch (_) {}
+  }
+
+  function startRefinePoll() {
+    stopRefinePoll();
+    S._refinePollTimer = setInterval(async () => {
+      const runningFile = S._refineRunningFile || S._refineTarget;
+      if (!runningFile) { stopRefinePoll(); return; }
+      const file = runningFile;
+      try {
+        const r = await fetch(`/api/retranscribe/status?file=${encodeURIComponent(file)}`);
+        const data = await r.json();
+        const t = data.task || {};
+        const modalStillHere = S.refineDrawerOpen && S._refineTarget === file && $("refineProgWrap");
+        if (t.status === "running") {
+          if (modalStillHere) { setRefineRunningUI(true); updateRefineProgressUI(t); }
+          return;
+        }
+        stopRefinePoll();
+        if (S._refineRunningFile === file) S._refineRunningFile = null;
+        if (modalStillHere) setRefineRunningUI(false);
+        if (t.status === "done") {
+          toast(`离线精修完成：${t.segment_count || ""} 段（可在历史记录点「精修」查看）`);
+          if (modalStillHere) {
+            updateRefineProgressUI({ progress: 1, message: t.message || "精修完成" });
+            loadRefineResultIfAny(file);
+          }
+        } else if (t.status === "error") {
+          toast(t.message || "离线精修失败", "error");
+          if (modalStillHere) {
+            $("refineProgWrap").hidden = false;
+            $("refineProgText").textContent = t.message || "精修失败";
+          }
+        } else if (modalStillHere && t.status === "cancelled") {
+          $("refineProgWrap").hidden = false;
+          $("refineProgText").textContent = t.message || "已取消";
+        }
+      } catch (_) {}
+    }, 1000);
+  }
+
+  async function loadRefineResultIfAny(file) {
+    try {
+      const r = await fetch(`/api/retranscribe/result?file=${encodeURIComponent(file)}`);
+      if (r.status === 204 || !r.ok) return;
+      const doc = await r.json();
+      if (S._refineTarget !== file || !S.refineDrawerOpen || !$("refineResultWrap")) return;
+      const segs = doc.segments || [];
+      $("refineResultWrap").hidden = false;
+      const prov = (doc.provider_used || "cuda").toUpperCase();
+      let meta = `共 ${segs.length} 段 · 耗时约 ${Math.round(doc.elapsed_seconds || 0)}s · 设备 ${prov} · ${doc.generated_at || ""}`;
+      if (doc.fallback_reason) meta += " · 已自动回退 CPU";
+      $("refineResultMeta").textContent = meta;
+      $("btnRefineDownloadMd").href = `/api/retranscribe/markdown?file=${encodeURIComponent(file)}`;
+      S._refineLastRenderedText = segs.map((x) => `[${fmtShortMin(x.t0)}] ${x.speaker || "未标注"}：${x.text}`).join("\n");
+      $("refineResultList").innerHTML = segs.map((s) => `
+        <div class="refine-seg-row">
+          <div class="refine-seg-head"><span class="refine-seg-time">${fmtShortMin(s.t0)}</span><b>${esc(s.speaker || "未标注")}</b></div>
+          <div class="refine-seg-text">${esc(s.text)}</div>
+        </div>
+      `).join("");
+    } catch (_) {}
+  }
+
+  function copyRefineText() {
+    const txt = S._refineLastRenderedText || "";
+    if (!txt) { toast("暂无精修文本可复制", "warn"); return; }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(() => toast("已复制精修全文")).catch(() => toast("复制失败，请用下载 Markdown", "error"));
+    } else {
+      toast("当前环境不支持一键复制，请用下载 Markdown", "warn");
+    }
+  }
+
   function renderHistory() {
     const grid = $("historyGrid");
     if (!grid) return;
@@ -1888,7 +2212,7 @@
           <button class="btn btn-sm" data-h="md">MD</button>
           <button class="btn btn-sm" data-h="txt">TXT</button>
           <button class="btn btn-sm" data-h="json">JSON</button>
-          ${(item.audio && item.audio.available) ? `<button class="btn btn-sm" data-h="audio">原声</button>` : ""}
+          ${(item.audio && item.audio.available) ? `<button class="btn btn-sm" data-h="audio">原声</button><button class="btn btn-sm" data-h="refine" title="用离线大模型重新转写本场原录音">精修</button>` : ""}
         </div>
         ${(item.audio && item.audio.available) ? historyAudioHtml(item.audio) : ""}
       `;
@@ -1898,6 +2222,8 @@
       card.querySelector('[data-h="md"]').addEventListener("click", () => downloadExport("md", item.file));
       card.querySelector('[data-h="txt"]').addEventListener("click", () => downloadExport("txt", item.file));
       card.querySelector('[data-h="json"]').addEventListener("click", () => downloadExport("json", item.file));
+      const hRefineBtn = card.querySelector('[data-h="refine"]');
+      if (hRefineBtn) hRefineBtn.addEventListener("click", () => openRefineDrawer(item.file));
       const hAudioBtn = card.querySelector('[data-h="audio"]');
       if (hAudioBtn) {
         hAudioBtn.addEventListener("click", () => {
@@ -2068,6 +2394,21 @@
         toast(next ? "已开启原录音保存" : "已关闭原录音保存（已保存的录音和文字保留）");
       }
     });
+    $("btnCloseRefineDrawer").addEventListener("click", closeRefineDrawer);
+    $("btnRefineDrawerClose").addEventListener("click", closeRefineDrawer);
+    $("refineDrawerBackdrop").addEventListener("click", closeRefineDrawer);
+    $("btnRefineStart").addEventListener("click", startRefineJob);
+    $("btnRefineCancel").addEventListener("click", cancelRefineJob);
+    $("btnRefineCopy").addEventListener("click", copyRefineText);
+    $("refineHotwords").addEventListener("keydown", (ev) => { if (ev.key !== "Escape") ev.stopPropagation(); });
+    const btnOpenRefineCur = $("btnOpenRefineCurrent");
+    if (btnOpenRefineCur) {
+      btnOpenRefineCur.addEventListener("click", () => {
+        const f = S.state && S.state.file;
+        if (!f) { toast("当前还没有可精修的录音存档", "warn"); return; }
+        openRefineDrawer(f);
+      });
+    }
     $("btnAudioPlayClose").addEventListener("click", () => {
       const el = $("audioPlayEl");
       if (el) el.pause();
@@ -2248,12 +2589,13 @@
     window.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
         if (S.modelDrawerOpen) closeModelDrawer();
+        if (S.refineDrawerOpen) closeRefineDrawer();
         if (S.modalIsOpen) closeModal();
         if (S.popoverIsOpen) closePopover();
         closeDrawers();
         return;
       }
-      if (S.modalIsOpen || S.modelDrawerOpen || S.editingId !== null) return;
+      if (S.modalIsOpen || S.modelDrawerOpen || S.refineDrawerOpen || S.editingId !== null) return;
       if (ev.ctrlKey && ev.key === "Enter") {
         ev.preventDefault();
         primaryAction();
@@ -2393,7 +2735,7 @@
   function lakeGateOpen() {
     if (!pref("idleLakeAnim", true) || lake.isDismissed) return false;
     if (!S.state || S.state.status !== "idle") return false;
-    if (S.modalIsOpen || S.modelDrawerOpen || S.editingId !== null) return false;
+    if (S.modalIsOpen || S.modelDrawerOpen || S.refineDrawerOpen || S.editingId !== null) return false;
     const box = $("promptBox");
     if (!box || !box.getClientRects().length || box.clientWidth <= 0 || box.clientHeight <= 0) return false;
     if (document.hidden || !lake.inViewport) return false;
@@ -2427,7 +2769,7 @@
   }
 
   function lakeIsSuspended() {
-    return document.hidden || S.modalIsOpen || S.modelDrawerOpen;
+    return document.hidden || S.modalIsOpen || S.modelDrawerOpen || S.refineDrawerOpen;
   }
 
   function lakeIsDimMode() {

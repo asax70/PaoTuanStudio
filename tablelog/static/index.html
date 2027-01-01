@@ -465,6 +465,7 @@
           <audio id="audioExportPlayer" controls preload="metadata" style="width:100%;margin-top:8px;height:36px"></audio>
           <div class="setting-desc" style="margin-top:6px">原始录音保存在 sessions/recordings/ 下；段落右侧点喇叭可直接回听那一句话。</div>
           <div id="audioExportActions" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px"></div>
+          <button class="btn btn-sm" id="btnOpenRefineCurrent" type="button">离线精修重转（大模型）</button>
         </div>
 
         <div class="stats-grid">
@@ -505,6 +506,7 @@
       <button class="md-chip" data-mcat="featured" type="button">推荐</button>
       <button class="md-chip" data-mcat="asr" type="button">语音转写</button>
       <button class="md-chip" data-mcat="vp" type="button">声纹识别</button>
+      <button class="md-chip" data-mcat="refine" type="button">精修重转</button>
     </div>
   </div>
   <div class="md-list-scroll" id="modelListScroll">
@@ -514,6 +516,55 @@
       <div class="md-empty-desc">当前搜索词或分类下没有可用的本地模型。</div>
       <button class="btn btn-sm" id="btnModelClearFilters" type="button">清除搜索与筛选</button>
     </div>
+  </div>
+</aside>
+
+<!-- 离线精修重转：与模型与识别引擎一致的右侧滑出抽屉 -->
+<div id="refineDrawerBackdrop" class="model-drawer-backdrop" hidden></div>
+<aside id="refineDrawer" class="model-drawer refine-drawer" role="dialog" aria-modal="true" aria-labelledby="refineDrawerTitle" hidden>
+  <div class="md-header">
+    <div>
+      <h2 class="md-title" id="refineDrawerTitle">离线精修重转</h2>
+      <div class="refine-drawer-sub" id="refineTargetDesc"></div>
+    </div>
+    <button class="icon-btn" id="btnCloseRefineDrawer" type="button" aria-label="关闭精修面板" title="关闭（Esc）"><svg class="icon"><use href="#i-close"/></svg></button>
+  </div>
+  <div class="md-list-scroll" id="refineDrawerBody">
+    <div class="refine-drawer-stack">
+      <div class="refine-desc-box">用离线大模型重新识别本场已保存的原录音，生成独立精修稿（不改动原实时记录）。分轨录音自动按成员逐轨识别锁定昵称，混音录音自动匹配声纹库。模型下载与管理在左上角「模型与识别引擎 → 精修重转」中统一进行。</div>
+      <div class="refine-env-bar" id="refineEnvBar">正在检查模型与运行环境状态...</div>
+      <div>
+        <div class="refine-meta-line" style="margin-bottom:6px;">专有名词热词（人物、NPC、地名、技能术语，逗号分隔，模型会优先识别这些词）</div>
+        <input id="refineHotwords" class="input input-sm" style="width:100%;" placeholder="如：雾港, 阿杰, 奈亚拉托提普, SAN check, d100" maxlength="1500" aria-label="精修热词">
+      </div>
+      <div class="refine-row">
+        <select id="refineProvider" class="input input-sm" aria-label="推理设备">
+          <option value="cuda">GPU（CUDA 加速，推荐）</option>
+          <option value="cpu">纯 CPU</option>
+        </select>
+        <button class="btn primary" id="btnRefineStart" type="button">开始精修重转</button>
+        <button class="btn" id="btnRefineCancel" type="button" hidden>取消任务</button>
+        <span class="refine-meta-line" id="refineModeHint"></span>
+      </div>
+      <div class="refine-prog-box" id="refineProgWrap" hidden>
+        <div class="refine-bar-track"><div class="refine-bar-fill" id="refineBarFill"></div></div>
+        <div class="refine-meta-line" id="refineProgText" style="margin-top:6px;"></div>
+      </div>
+      <div id="refineResultWrap" hidden>
+        <div class="refine-row" style="justify-content: space-between; margin-bottom:10px;">
+          <span class="refine-meta-line" id="refineResultMeta"></span>
+          <div class="refine-row">
+            <a class="btn btn-sm primary-ghost" id="btnRefineDownloadMd" download>下载 Markdown</a>
+            <button class="btn btn-sm" id="btnRefineCopy" type="button">复制全文</button>
+          </div>
+        </div>
+        <div class="refine-result-list" id="refineResultList"></div>
+      </div>
+    </div>
+  </div>
+  <div class="refine-drawer-foot">
+    <span class="refine-meta-line">提示：关闭面板不会中断后台精修，转完会弹通知</span>
+    <button class="btn" id="btnRefineDrawerClose" type="button">关闭</button>
   </div>
 </aside>
 

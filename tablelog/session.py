@@ -77,6 +77,8 @@ class SessionManager:
         self._parallel_mic_enabled = bool(self._prefs.get("parallel_mic_enabled", False))
         self._parallel_mic_name = str(self._prefs.get("parallel_mic_name") or "")
         self._save_audio_enabled = bool(self._prefs.get("save_audio_enabled", True))
+        _rmid = str(self._prefs.get("refine_model_id") or models.DEFAULT_REFINE_MODEL_ID)
+        self._refine_model_id = _rmid if _rmid in models.REFINE_MODEL_SPECS else models.DEFAULT_REFINE_MODEL_ID
         self._audio_rec: recorder.SessionAudioRecorder | None = None
         self._audio_lock = threading.Lock()
         self._vp_live: dict | None = None   # 现场录声纹任务 {name, device_id, seconds, elapsed}
@@ -128,6 +130,8 @@ class SessionManager:
                 "parallel_mic_enabled": self._parallel_mic_enabled,
                 "parallel_mic_name": self._parallel_mic_name,
                 "save_audio_enabled": self._save_audio_enabled,
+                "refine_model_id": self._refine_model_id,
+                "refine_model_id": self._refine_model_id,
             })
         except Exception:
             pass
@@ -247,6 +251,7 @@ class SessionManager:
                 "parallel_mic_enabled": self._parallel_mic_enabled,
                 "parallel_mic_name": self._parallel_mic_name,
                 "save_audio_enabled": self._save_audio_enabled,
+                "refine_model_id": self._refine_model_id,
                 "vp_live": dict(self._vp_live) if self._vp_live else None,
             }
         st["audio"] = recorder.list_audio_for_session(
@@ -302,6 +307,7 @@ class SessionManager:
                 "parallel_mic_enabled": self._parallel_mic_enabled,
                 "parallel_mic_name": self._parallel_mic_name,
                 "save_audio_enabled": self._save_audio_enabled,
+                "refine_model_id": self._refine_model_id,
                 "audio": recorder.list_audio_for_session(
                     self.sessions_dir, self._file_path.name if self._file_path else None
                 ),
@@ -477,6 +483,17 @@ class SessionManager:
                 self._parallel_mic_name = str(name).strip()[:24]
             self._save_prefs_locked()
         self._emit_status()
+
+    def set_refine_model(self, model_id: str) -> str:
+        """设置默认离线精修模型（在「模型与识别引擎」面板点选精修模型卡片时调用，持久化到 settings.json）。"""
+        mid = str(model_id or "").strip()
+        if mid not in models.REFINE_MODEL_SPECS:
+            raise ValueError(f"未知的精修模型：{model_id}")
+        with self._lock:
+            self._refine_model_id = mid
+            self._save_prefs_locked()
+        self._emit_status()
+        return mid
 
     def set_save_audio(self, on: bool) -> None:
         """设置是否保存原录音（默认开启）。录制中也可切换：关闭立即停止写入并收尾 WAV 头，

@@ -273,7 +273,7 @@ def main() -> int:
             page.wait_for_selector("#modelDrawer:not([hidden])")
             page.wait_for_timeout(300)
             assert page.inner_text("#modelDrawerTitle") == "模型与识别引擎"
-            assert page.locator("#modelCardsList .m-card").count() == 2
+            assert page.locator("#modelCardsList .m-card").count() == 3
 
             page.fill("#modelSearchInput", "CAM++")
             page.wait_for_timeout(120)
@@ -286,11 +286,16 @@ def main() -> int:
             assert page.locator("#modelEmptyState").is_visible()
             page.click("#btnModelClearFilters")
             page.wait_for_timeout(120)
-            assert page.locator("#modelCardsList .m-card").count() == 2
+            assert page.locator("#modelCardsList .m-card").count() == 3
 
             page.click('.md-chip[data-mcat="vp"]')
             assert page.locator("#modelCardsList .m-card").count() == 1
+            page.click('.md-chip[data-mcat="refine"]')
+            assert page.locator("#modelCardsList .m-card").count() == 1
+            assert page.locator('#modelCardsList .m-card[data-mid="refine:qwen3_asr_1.7b"]').count() == 1
+            assert "Qwen3-ASR-1.7B" in page.inner_text('#modelCardsList .m-card[data-mid="refine:qwen3_asr_1.7b"]')
             page.click('.md-chip[data-mcat="all"]')
+            assert page.locator("#modelCardsList .m-card").count() == 3
 
             page.locator('.m-card[data-mid="vp"] [data-mact="star"]').click()
             page.click("#btnModelStarredFilter")
@@ -307,6 +312,38 @@ def main() -> int:
             page.wait_for_timeout(150)
             assert page.locator("#modelDrawer").is_hidden()
             print("[OK] 模型与识别引擎抽屉：搜索/分类/收藏/详情展开/选中与 Esc 关闭均正常")
+
+            # 4.6b 离线精修重转：右侧滑出面板（与模型抽屉同风格）、互斥跳转与 Esc 关闭
+            page.click('[data-nav="history"]')
+            page.wait_for_selector('.hist-card [data-h="refine"]', timeout=8000)
+            page.locator('.hist-card [data-h="refine"]').first.click()
+            page.wait_for_selector("#refineDrawer:not([hidden])", timeout=5000)
+            page.wait_for_timeout(350)
+            page.wait_for_function("() => document.getElementById('refineEnvBar').textContent.indexOf('正在检查') === -1", timeout=10000)
+            assert page.is_hidden("#modalOverlay"), "精修必须使用右侧抽屉而非居中弹窗"
+            rect = page.evaluate("() => { const r = document.getElementById('refineDrawer').getBoundingClientRect(); return { right: r.right, width: r.width, vw: window.innerWidth }; }")
+            assert abs(rect["right"] - rect["vw"]) < 2 and rect["width"] > 400, f"抽屉未贴合右侧滑出：{rect}"
+            assert page.inner_text("#refineTargetDesc").strip() != ""
+            assert page.is_visible("#refineHotwords") and page.is_visible("#btnRefineStart")
+            # 热词输入框聚焦时按 Esc 也可关闭抽屉
+            page.click("#refineHotwords")
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(200)
+            assert page.is_hidden("#refineDrawer")
+            # 重新打开 -> 模型管理跳转模型抽屉并互斥
+            page.locator('.hist-card [data-h="refine"]').first.click()
+            page.wait_for_selector("#btnRefineManageModel", timeout=5000)
+            page.click("#btnRefineManageModel")
+            page.wait_for_selector("#modelDrawer:not([hidden])", timeout=5000)
+            page.wait_for_timeout(200)
+            assert page.is_hidden("#refineDrawer"), "跳去模型管理后精修抽屉应关闭（互斥）"
+            assert page.locator('.md-chip[data-mcat="refine"]').evaluate("el => el.classList.contains('active')")
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(150)
+            assert page.is_hidden("#modelDrawer")
+            page.click('[data-nav="live"]')
+            page.wait_for_timeout(200)
+            print("[OK] 离线精修右侧滑出抽屉：样式骨架、热词框内 Esc、模型管理互斥跳转均正常")
 
             # 4.7 输入框闲置冰湖彩蛋（完全按 Google AI Studio 官方 ZgM5id 参数与触发规则验收）
             cfg = page.evaluate("window.__tablelogLake.config()")

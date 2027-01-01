@@ -125,6 +125,94 @@ def vp_model_status(models_dir: Path | None = None) -> dict:
     }
 
 
+
+
+# ---------------------------------------------------------------- 离线精修大模型（models_offline/）
+OFFLINE_ROOT = config.ROOT / "models_offline"
+DEFAULT_REFINE_MODEL_ID = "qwen3_asr_1.7b"
+
+_QWEN_MS = "https://www.modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx/resolve/master"
+_QWEN_HF = "https://hf-mirror.com/zengshuishui/Qwen3-ASR-onnx/resolve/main"
+
+# 每个文件项：(相对 OFFLINE_ROOT 的路径, 字节数, SHA-256, [(源标签, 完整 URL), ...])
+REFINE_MODEL_SPECS: dict[str, dict] = {
+    "qwen3_asr_1.7b": {
+        "id": "qwen3_asr_1.7b",
+        "name": "Qwen3-ASR-1.7B 离线精修",
+        "slug": "qwen3-asr-1.7b-int8-offline-refine",
+        "model_dir": OFFLINE_ROOT / "qwen3_asr_1.7b",
+        "files": [
+            ("qwen3_asr_1.7b/conv_frontend.onnx", 48080441, "fa894a4ba53da6a4238f2a6ca0b09362e505d39cecbd646051b033e2e8d7e2fb",
+             [("ModelScope 魔搭", f"{_QWEN_MS}/model_1.7B/conv_frontend.onnx"), ("hf-mirror", f"{_QWEN_HF}/model_1.7B/conv_frontend.onnx")]),
+            ("qwen3_asr_1.7b/encoder.int8.onnx", 314222162, "436fbd910a0c8914851e5ac1354e807be9f283d08a5da728adaa609731c41469",
+             [("ModelScope 魔搭", f"{_QWEN_MS}/model_1.7B/encoder.int8.onnx"), ("hf-mirror", f"{_QWEN_HF}/model_1.7B/encoder.int8.onnx")]),
+            ("qwen3_asr_1.7b/decoder.int8.onnx", 2037458645, "c43c853fa6e97d08365cb8a5502b360b595cd43c00dc60e4d8ca7cc18cad460b",
+             [("ModelScope 魔搭", f"{_QWEN_MS}/model_1.7B/decoder.int8.onnx"), ("hf-mirror", f"{_QWEN_HF}/model_1.7B/decoder.int8.onnx")]),
+            ("qwen3_asr_1.7b/tokenizer/vocab.json", 2776833, "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+             [("ModelScope 魔搭", f"{_QWEN_MS}/tokenizer/vocab.json"), ("hf-mirror", f"{_QWEN_HF}/tokenizer/vocab.json")]),
+            ("qwen3_asr_1.7b/tokenizer/merges.txt", 1671853, "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+             [("ModelScope 魔搭", f"{_QWEN_MS}/tokenizer/merges.txt"), ("hf-mirror", f"{_QWEN_HF}/tokenizer/merges.txt")]),
+            ("qwen3_asr_1.7b/tokenizer/tokenizer_config.json", 12487, "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c",
+             [("ModelScope 魔搭", f"{_QWEN_MS}/tokenizer/tokenizer_config.json"), ("hf-mirror", f"{_QWEN_HF}/tokenizer/tokenizer_config.json")]),
+            ("qwen3_asr_1.7b/tokenizer/chat_template.json", 1161, "75a8cfca24f00de72d796fbfed6858fc9614ef3dabd8696684cc3bc03a9c58ff",
+             [("ModelScope 魔搭", f"{_QWEN_MS}/tokenizer/chat_template.json"), ("hf-mirror", f"{_QWEN_HF}/tokenizer/chat_template.json")]),
+            ("silero_vad.onnx", 643854, "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+             [("GitHub Release", "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"),
+              ("hf-mirror", "https://hf-mirror.com/csukuangfj/sherpa-onnx-silero-vad/resolve/main/silero_vad.onnx")]),
+        ],
+    },
+}
+
+
+def _valid_refine_id(model_id: str | None) -> str:
+    mid = str(model_id or "").strip()
+    return mid if mid in REFINE_MODEL_SPECS else DEFAULT_REFINE_MODEL_ID
+
+
+def refine_model_status(model_id: str | None = None, verify_hash: bool = True) -> dict:
+    mid = _valid_refine_id(model_id)
+    spec = REFINE_MODEL_SPECS[mid]
+    files_out = []
+    missing = []
+    total_bytes = 0
+    present_bytes = 0
+    for rel, size, sha, _urls in spec["files"]:
+        ok = _file_ok(OFFLINE_ROOT / rel, size, sha, full_hash=verify_hash)
+        total_bytes += size
+        if ok:
+            present_bytes += size
+        else:
+            missing.append(rel)
+        files_out.append({"name": rel, "size": size, "sha256": sha, "ready": ok})
+    first_urls = spec["files"][2][3] if len(spec["files"]) > 2 else spec["files"][0][3]
+    return {
+        "id": mid,
+        "name": spec["name"],
+        "slug": spec["slug"],
+        "ready": not missing,
+        "missing": missing,
+        "dir": str(OFFLINE_ROOT),
+        "model_dir": str(spec["model_dir"]),
+        "size": total_bytes,
+        "total_bytes": total_bytes,
+        "present_bytes": present_bytes,
+        "files": files_out,
+        "urls": [u for _lbl, u in first_urls],
+        "size_label": f"{total_bytes / 1e9:.1f} GB" if total_bytes >= 1000000000 else f"{total_bytes / (1024 ** 2):.0f} MB",
+    }
+
+
+def all_refine_models_status() -> list[dict]:
+    return [refine_model_status(mid) for mid in REFINE_MODEL_SPECS]
+
+
+def verify_refine_models(model_id: str | None = None) -> dict[str, bool]:
+    mid = _valid_refine_id(model_id)
+    spec = REFINE_MODEL_SPECS[mid]
+    return {rel: _file_ok(OFFLINE_ROOT / rel, size, sha, full_hash=True) for rel, size, sha, _u in spec["files"]}
+
+
+
 def download_state() -> dict:
     with _lock:
         return dict(_state)
@@ -193,7 +281,8 @@ def _download_item(dest_name: str, size: int, sha: str, urls: list[tuple[str, st
     if _file_ok(final, size, sha):
         return size
     part = models_dir / (dest_name + ".part")
-    models_dir.mkdir(parents=True, exist_ok=True)
+    final.parent.mkdir(parents=True, exist_ok=True)
+    part.parent.mkdir(parents=True, exist_ok=True)
     errors = []
     # urls 传入的每一项都必须是完整下载地址（远端文件名可与本地 dest_name 不同），直接请求
     for label, url in urls:
@@ -251,6 +340,8 @@ def download_models(kind: str = "all", progress: ProgressFn | None = None,
     try:
         from urllib.parse import urlsplit
 
+        if kind not in ("all", "asr", "vp", "refine"):
+            raise ValueError(f"不支持的模型下载类型：{kind}")
         items: list[tuple[str, int, str, list[tuple[str, str]], str]] = []
         if kind in ("all", "asr"):
             for name, size, sha in config.ASR_FILES:
@@ -261,6 +352,10 @@ def download_models(kind: str = "all", progress: ProgressFn | None = None,
             # VP 远端资产名与本地保存名不同，必须使用清单给出的完整 URL 原样请求
             vp_urls = [(urlsplit(u).netloc or f"源{i + 1}", u) for i, u in enumerate(vurls)]
             items.append((vname, vsize, vsha, vp_urls, "vp"))
+        if kind == "refine":
+            spec = REFINE_MODEL_SPECS[DEFAULT_REFINE_MODEL_ID]
+            for rel, size, sha, urls in spec["files"]:
+                items.append((rel, size, sha, urls, "refine"))
 
         grand_total = sum(it[1] for it in items)
         _set_state(phase="downloading", done=0, total=grand_total)
@@ -271,10 +366,13 @@ def download_models(kind: str = "all", progress: ProgressFn | None = None,
                 done += size
                 _set_state(phase="downloading", done=done, total=grand_total, file=name)
                 continue
-            done += _download_item(name, size, sha, urls, done, grand_total, item_kind, stop, progress, d)
+            target_dir = OFFLINE_ROOT if item_kind == 'refine' else d
+            done += _download_item(name, size, sha, urls, done, grand_total, item_kind, stop, progress, target_dir)
 
         _set_state(running=False, phase="done", done=grand_total, total=grand_total, file="")
         result = {"asr": asr_status(d), "vp": vp_model_status(d)}
+        if kind == "refine":
+            result["refine_model"] = refine_model_status()
         if progress:
             progress({"phase": "done", "done": grand_total, "total": grand_total, **result})
         return result

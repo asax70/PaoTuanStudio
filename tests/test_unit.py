@@ -2299,3 +2299,395 @@ def test_parallel_recorder_reopen_preserves_manifest_labels_without_reopen_event
     with wave.open(str(folder / "tracks" / by_key["u1001"]["file"]), "rb") as w:
         secs = w.getnframes() / 16000.0
     assert secs >= 0.18, f"续写后分轨文件被截坏：{secs}s"
+
+
+# ---------------------------------------------------------------- 离线精修重转
+def test_offline_worker_clean_text_hotwords_and_vad_segments():
+    from tablelog.offline_worker import clean_asr_text, merge_hotwords, segments_from_flags
+
+    assert clean_asr_text("language English<asr_text>I will roll a D100.") == "I will roll a D100."
+    assert clean_asr_text("language Chinese<asr_text>欢迎来到雾港。") == "欢迎来到雾港。"
+    assert clean_asr_text("正常文本<|im_end|>") == "正常文本"
+    assert clean_asr_text("") == ""
+
+    hw = merge_hotwords("雾港, 阿杰，SAN check、d100  COC\nSAN check")
+    assert hw == "雾港,阿杰,SAN check,d100 COC", f"热词格式不符：{hw}"
+
+    # 构造 20s 音频、hop=0.1s 的语音窗：0.5~2.0s 与 2.4~4.0s 间隔 0.4s 应合并；6.0~7.0s 间隔大应分开
+    flags = [False] * 200
+    for k in range(5, 20):
+        flags[k] = True
+    for k in range(24, 40):
+        flags[k] = True
+    for k in range(60, 70):
+        flags[k] = True
+    segs = segments_from_flags(flags, hop_sec=0.1, total_dur=20.0, min_silence_sec=0.5, merge_gap_sec=0.65, max_seg_sec=20.0)
+    assert len(segs) == 2, f"预期 2 段实际 {len(segs)}：{segs}"
+    assert segs[0][0] < 0.5 and segs[0][1] > 4.0, f"前两小段未正确合并：{segs}"
+    assert segs[1][0] > 5.5 and segs[1][1] <= 7.2
+
+    # 超长段强制切分不超过 max_seg_sec
+    long_flags = [True] * 600  # 60s 连续语音
+    long_segs = segments_from_flags(long_flags, hop_sec=0.1, total_dur=60.0, max_seg_sec=20.0)
+    assert len(long_segs) == 3
+    assert all(b - a <= 20.0 + 0.35 + 1e-6 for a, b in long_segs), f'{long_segs}'
+
+
+def _write_min_wav(path: Path, seconds: float = 1.0) -> None:
+    import wave
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x00\x00" * int(16000 * seconds))
+
+
+def _write_fake_worker_script(folder: Path, sleep_s: float = 0.2) -> Path:
+    """生成一个模拟精修 worker 的 Python 小脚本（输出 RT_PROGRESS 进度并写结果 JSON）。"""
+    script = folder / "fake_rt_worker.py"
+    script.write_text(
+        "import json, sys, time\n"
+        "args = sys.argv\n"
+        "job_p = args[args.index('--job') + 1]\n"
+        "out_p = args[args.index('--out') + 1]\n"
+        f"time.sleep({sleep_s})\n"
+        "print('RT_PROGRESS ' + json.dumps({'phase': 'decode', 'done': 1, 'total': 2, 'message': '识别一半'}), flush=True)\n"
+        "doc = {'mode': 'mix', 'provider_used': 'cuda', 'fallback_reason': '', 'hotwords': '测试', 'elapsed_seconds': 1.5,\n"
+        "       'segments': [{'id': 1, 't0': 0.5, 't1': 2.0, 'text': '这是精修后的一句话。', 'speaker': '', 'lane_key': ''}]}\n"
+        "open(out_p, 'w', encoding='utf-8').write(json.dumps(doc, ensure_ascii=False))\n",
+        encoding="utf-8",
+    )
+    return script
+
+
+def test_retranscribe_manager_lifecycle_cancel_mutex_and_markdown(tmp_path: Path):
+    import sys
+    from tablelog import retranscribe as rt
+
+    mgr = rt.RetranscribeManager(
+        sessions_dir=tmp_path / "sessions",
+        python_exe=sys.executable,
+    )
+    # 绕开真实大模型文件检查：在临时 monkeypatch 中把环境就绪函数短路
+    orig_env = mgr.environment_status
+    mgr.environment_status = lambda: {"gpu_env_ready": True, "model_ready": True, "expected_mb": 2400, "missing_files": []}  # type: ignore
+
+    sdir = tmp_path / "sessions"
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "s1.json").write_text('{"title": "测试场次", "segments": [{"t0": 0, "t1": 3, "speaker": "阿杰", "text": "旧文"}]}', encoding="utf-8")
+    _write_min_wav(sdir / "recordings" / "s1" / "mix.wav", 2.0)
+    (sdir / "s2.json").write_text('{"title": "第二场", "segments": []}', encoding="utf-8")
+    _write_min_wav(sdir / "recordings" / "s2" / "mix.wav", 2.0)
+
+    fake_script = _write_fake_worker_script(tmp_path, sleep_s=0.15)
+    mgr._worker_cmd_builder = lambda jp, op: [sys.executable, str(fake_script), "--job", str(jp), "--out", str(op)]
+
+    st = mgr.start("s1.json", hotwords="奈亚拉托提普", provider="cuda")
+    assert st["status"] == "running"
+    # 运行中重复启动其他场次应触发互斥保护
+    try:
+        mgr.start("s2.json")
+        raise AssertionError("并发精修未被拦截")
+    except RuntimeError:
+        pass
+
+    deadline = time.time() + 5
+    while time.time() < deadline and mgr.status("s1.json")["status"] == "running":
+        time.sleep(0.05)
+    done_st = mgr.status("s1.json")
+    assert done_st["status"] == "done", f"精修未完成：{done_st}"
+
+    doc = mgr.get_result("s1.json")
+    assert doc is not None and len(doc["segments"]) == 1 and doc["segments"][0]["text"] == "这是精修后的一句话。"
+    # 原实时存档内容完全未被改动
+    orig = json.loads((sdir / "s1.json").read_text(encoding="utf-8"))
+    assert orig["segments"][0]["text"] == "旧文"
+    # 精修结果目录下不残留临时文件
+    leftover = [p.name for p in (sdir / "recordings" / "s1").iterdir()]
+    assert leftover == ["mix.wav", "refined.json"] or sorted(leftover) == sorted(["mix.wav", "refined.json"]), f"残留临时文件：{leftover}"
+
+    md, disp = mgr.markdown_bytes("s1.json")
+    assert "这是精修后的一句话" in md.decode("utf-8-sig") and "attachment" in disp
+
+    # 缓存状态查询（新 manager 实例也能发现已有精修稿）
+    mgr2 = rt.RetranscribeManager(sessions_dir=sdir, python_exe=sys.executable)
+    assert mgr2.status("s1.json")["status"] == "done" and mgr2.has_saved_result("s1.json")
+
+    # 取消测试
+    slow_script = _write_fake_worker_script(tmp_path, sleep_s=8.0)
+    mgr._worker_cmd_builder = lambda jp, op: [sys.executable, str(slow_script), "--job", str(jp), "--out", str(op)]
+    mgr.start("s2.json")
+    time.sleep(0.4)
+    assert mgr.cancel("s2.json") is True
+    time.sleep(0.4)
+    assert mgr.status("s2.json")["status"] == "cancelled"
+
+    # 路径穿越拒绝
+    for bad in ("../evil.json", "a/b.json", "..\\escape.json", "not_json.txt"):
+        try:
+            mgr.start(bad)
+            raise AssertionError(f"未拒绝非法文件名：{bad}")
+        except (ValueError, RuntimeError):
+            pass
+
+
+def test_retranscribe_http_api_auth_and_routes(tmp_path: Path, monkeypatch):
+    import sys, socket, threading
+    import httpx, uvicorn
+    from tablelog import models as models_mod, server as tl_server
+    from tablelog import retranscribe as rt
+
+    monkeypatch.setattr(models_mod, "missing_asr_files", lambda *a, **k: [])
+    mgr = _make_mgr(tmp_path)
+    (tmp_path / "sessions" / "h1.json").write_text('{"title":"H1","segments":[]}', encoding="utf-8")
+    _write_min_wav(tmp_path / "sessions" / "recordings" / "h1" / "mix.wav", 1.0)
+
+    fake_script = _write_fake_worker_script(tmp_path, sleep_s=0.1)
+    rt_mgr = rt.RetranscribeManager(
+        sessions_dir=tmp_path / "sessions",
+        python_exe=sys.executable,
+        worker_cmd_builder=lambda jp, op: [sys.executable, str(fake_script), "--job", str(jp), "--out", str(op)],
+    )
+    orig_env = rt_mgr.environment_status
+    rt_mgr.environment_status = lambda: {"gpu_env_ready": True, "model_ready": True, "expected_mb": 2400, "missing_files": []}  # type: ignore
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    app = tl_server.create_app(session=mgr, host="127.0.0.1", port=port)
+    app.state.retranscribe = rt_mgr
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", access_log=False))
+    th = threading.Thread(target=server.run, daemon=True)
+    th.start()
+    try:
+        deadline = time.time() + 8
+        while time.time() < deadline and not server.started:
+            time.sleep(0.05)
+        assert server.started
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=5, trust_env=False) as client:
+            r = client.get("/api/retranscribe/env")
+            assert r.status_code == 200 and r.json()["model_ready"] is True
+            # 恶意 Origin 跨站 POST 必须 403
+            bad = client.post("/api/retranscribe/start", json={"file": "h1.json"}, headers={"Origin": "https://evil.example.com"})
+            assert bad.status_code == 403
+            bad_md = client.post("/api/retranscribe/cancel", headers={"Origin": "https://evil.example.com"})
+            assert bad_md.status_code == 403
+            # 正常启动并拿到结果与 Markdown
+            ok = client.post("/api/retranscribe/start", json={"file": "h1.json", "hotwords": "雾港", "provider": "cuda"})
+            assert ok.status_code == 200, ok.text
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                st = client.get("/api/retranscribe/status", params={"file": "h1.json"}).json()["task"]
+                if st["status"] != "running":
+                    break
+                time.sleep(0.1)
+            assert st["status"] == "done", st
+            res = client.get("/api/retranscribe/result", params={"file": "h1.json"})
+            assert res.status_code == 200 and res.json()["segments"][0]["text"]
+            md = client.get("/api/retranscribe/markdown", params={"file": "h1.json"})
+            assert md.status_code == 200 and "attachment" in md.headers.get("content-disposition", "")
+            assert client.get("/api/retranscribe/result", params={"file": "../secret.json"}).status_code == 400
+    finally:
+        server.should_exit = True
+        th.join(timeout=5)
+        mgr.shutdown()
+
+
+# ---------------------------------------------------------------- 精修模型并入模型与识别引擎面板
+def test_refine_model_registry_status_and_download_target_dir(tmp_path: Path, monkeypatch):
+    import hashlib
+    from tablelog import models as mm
+
+    content_map = {
+        "sub_dir/encoder.onnx": b"fake-encoder-bytes" * 100,
+        "vad.onnx": b"fake-vad-bytes" * 50,
+    }
+    sha_map = {k: hashlib.sha256(v).hexdigest() for k, v in content_map.items()}
+    fake_spec = {
+        "qwen3_asr_1.7b": {
+            "id": "qwen3_asr_1.7b",
+            "name": "Fake Refine Model",
+            "slug": "fake-refine",
+            "model_dir": tmp_path / "offline" / "sub_dir",
+            "files": [
+                (rel, len(data), sha_map[rel], [("TestSrc", f"http://127.0.0.1/{rel}")])
+                for rel, data in content_map.items()
+            ],
+        }
+    }
+    fake_root = tmp_path / "offline"
+    monkeypatch.setattr(mm, "OFFLINE_ROOT", fake_root)
+    monkeypatch.setattr(mm, "REFINE_MODEL_SPECS", fake_spec)
+
+    st0 = mm.refine_model_status("qwen3_asr_1.7b")
+    assert st0["ready"] is False and len(st0["missing"]) == 2 and len(st0["files"]) == 2
+
+    calls = []
+
+    def fake_download_item(dest_name, size, sha, urls, base_done, grand_total, kind, stop, progress, models_dir):
+        calls.append((dest_name, str(models_dir), kind, grand_total))
+        p = Path(models_dir) / dest_name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(content_map[dest_name])
+        info = {"running": True, "phase": "downloading", "kind": kind, "done": base_done + size, "total": grand_total, "file": dest_name}
+        mm._set_state(**info)
+        if progress:
+            progress(info)
+        return size
+
+    monkeypatch.setattr(mm, "_download_item", fake_download_item)
+    res = mm.download_models(kind="refine", reserved=False)
+    assert all(c[1] == str(fake_root) for c in calls), f"精修模型未下载到 OFFLINE_ROOT：{calls}"
+    assert all(c[2] == "refine" for c in calls)
+    assert res["refine_model"]["ready"] is True
+    assert mm.refine_model_status("qwen3_asr_1.7b")["ready"] is True
+    assert mm.verify_refine_models("qwen3_asr_1.7b") == {k: True for k in content_map}
+    # 未知 kind 拒绝
+    try:
+        mm.download_models(kind="bogus_kind")
+        raise AssertionError("未知 kind 应抛错")
+    except ValueError:
+        pass
+
+
+def test_refine_model_ws_selection_verify_and_persistence(tmp_path: Path, monkeypatch):
+    import socket
+    import threading
+    import time
+    import json as _json
+    import httpx
+    import uvicorn
+    from websockets.sync.client import connect
+    from tablelog import models as models_mod, server as tl_server
+
+    monkeypatch.setattr(models_mod, "missing_asr_files", lambda *a, **k: [])
+    mgr = _make_mgr(tmp_path)
+    assert mgr.snapshot()["refine_model_id"] == models_mod.DEFAULT_REFINE_MODEL_ID
+    try:
+        mgr.set_refine_model("nonexistent_model")
+        raise AssertionError("非法精修模型 ID 应拒绝")
+    except ValueError:
+        pass
+    mgr.set_refine_model("qwen3_asr_1.7b")
+    mgr2 = _make_mgr(tmp_path)
+    try:
+        assert mgr2.snapshot()["refine_model_id"] == "qwen3_asr_1.7b", "精修模型选择未持久化"
+    finally:
+        mgr2.shutdown()
+
+    # 兼容 HTTP 下载入口复用统一通道（不真正发起网络下载）
+    monkeypatch.setattr(models_mod, "download_models", lambda kind="all", **kw: {
+        "refine_model": models_mod.refine_model_status(), "called_kind": kind
+    })
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    app = tl_server.create_app(session=mgr, host="127.0.0.1", port=port)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", access_log=False))
+    th = threading.Thread(target=server.run, daemon=True)
+    th.start()
+    try:
+        deadline = time.time() + 8
+        while time.time() < deadline and not server.started:
+            time.sleep(0.05)
+        assert server.started
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=5, trust_env=False) as client:
+            bad_dl = client.post("/api/retranscribe/download_model", headers={"Origin": "https://evil.example.com"})
+            assert bad_dl.status_code == 403
+            ok_dl = client.post("/api/retranscribe/download_model", headers={"Origin": f"http://127.0.0.1:{port}"})
+            assert ok_dl.status_code == 200 and ok_dl.json()["ok"] is True
+
+        with connect(f"ws://127.0.0.1:{port}/ws", open_timeout=5) as ws:
+            msg = _json.loads(ws.recv(timeout=8))
+            for _ in range(20):
+                if msg.get("type") in ("snapshot", "snapshot_full") and "refine_models" in msg:
+                    break
+                msg = _json.loads(ws.recv(timeout=8))
+            assert msg.get("refine_models") and msg["refine_models"][0]["id"] == "qwen3_asr_1.7b"
+
+            # 校验精修模型（用临时微型清单真算 SHA-256，避免测试依赖 2.4GB 模型是否存在）
+            import hashlib as _hl
+            tiny_data = b"tiny-refine-test"
+            monkeypatch.setattr(models_mod, "OFFLINE_ROOT", tmp_path / "mini_offline")
+            mini_root = tmp_path / "mini_offline"
+            (mini_root / "m").mkdir(parents=True)
+            (mini_root / "m" / "a.onnx").write_bytes(tiny_data)
+            monkeypatch.setattr(models_mod, "REFINE_MODEL_SPECS", {
+                "qwen3_asr_1.7b": {"id": "qwen3_asr_1.7b", "name": "Mini", "slug": "mini", "model_dir": mini_root / "m",
+                    "files": [("m/a.onnx", len(tiny_data), _hl.sha256(tiny_data).hexdigest(), [("T", "http://x/a")])]},
+            })
+            ws.send(_json.dumps({"cmd": "verify_models", "kind": "refine"}))
+            found_ver = None
+            for _ in range(15):
+                m = _json.loads(ws.recv(timeout=8))
+                if m.get("type") == "models_verified" and m.get("kind") == "refine":
+                    found_ver = m
+                    break
+            assert found_ver is not None and all(found_ver["files"].values()), f"精修模型校验失败：{found_ver}"
+
+            # WS 切换精修模型收到广播
+            ws.send(_json.dumps({"cmd": "set_refine_model", "model_id": "qwen3_asr_1.7b"}))
+            got_change = False
+            for _ in range(15):
+                m = _json.loads(ws.recv(timeout=8))
+                if m.get("type") == "refine_model_changed":
+                    got_change = True
+                    assert m["refine_model_id"] == "qwen3_asr_1.7b"
+                    break
+            assert got_change
+
+            # WS 非法下载 kind 报错但不崩溃
+            ws.send(_json.dumps({"cmd": "download_models", "kind": "invalid_kind"}))
+            got_err = False
+            for _ in range(20):
+                m = _json.loads(ws.recv(timeout=8))
+                if m.get("type") == "error" and "refine" in m.get("message", ""):
+                    got_err = True
+                    break
+            assert got_err
+    finally:
+        server.should_exit = True
+        th.join(timeout=5)
+        mgr.shutdown()
+
+
+def test_retranscribe_builtin_cpu_fallback_when_no_gpu_env(tmp_path: Path, monkeypatch):
+    """便携包/新克隆仓库没有 .venv-gpu 目录时，下载完模型后仍能直接精修（自动用内置 sys.executable 跑 CPU）。"""
+    import sys
+    from tablelog import retranscribe as rt, models as mm
+
+    monkeypatch.setattr(mm, "REFINE_MODEL_SPECS", mm.REFINE_MODEL_SPECS)
+    sdir = tmp_path / "sessions"
+    sdir.mkdir(parents=True)
+    (sdir / "nofenv.json").write_text('{"title":"无GPU环境场","segments":[]}', encoding="utf-8")
+    _write_min_wav(sdir / "recordings" / "nofenv" / "mix.wav", 0.5)
+
+    mgr = rt.RetranscribeManager(
+        sessions_dir=sdir,
+        python_exe=tmp_path / "nonexistent_venv_gpu" / "Scripts" / "python.exe",
+    )
+    fake_script = _write_fake_worker_script(tmp_path, sleep_s=0.05)
+    seen = {}
+    orig_builder = None
+
+    def capture_builder(jp, op):
+        import json as _j
+        spec = _j.loads(Path(jp).read_text(encoding="utf-8"))
+        seen["provider"] = spec["provider"]
+        seen["cmd_python"] = str(mgr.active_python())
+        return [sys.executable, str(fake_script), "--job", str(jp), "--out", str(op)]
+
+    mgr._worker_cmd_builder = capture_builder
+    # 伪造模型已下载完整（避免依赖 2.4GB 文件是否存在）
+    monkeypatch.setattr(rt, "offline_files_status", lambda *a, **k: {"ready": True, "missing_files": [], "expected_mb": 2500, "present_mb": 2500})
+
+    st = mgr.start("nofenv.json", provider="cuda")  # 即使请求 cuda 也应安全降级 cpu
+    assert st["status"] == "running" and st["provider"] == "cpu", f"未自动降级 CPU：{st}"
+    assert Path(mgr.active_python()) == Path(sys.executable), "未回退到内置 Python"
+    deadline = time.time() + 5
+    while time.time() < deadline and mgr.status("nofenv.json")["status"] == "running":
+        time.sleep(0.05)
+    assert mgr.status("nofenv.json")["status"] == "done"
+    assert seen["provider"] == "cpu"

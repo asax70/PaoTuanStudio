@@ -313,6 +313,8 @@ with tempfile.TemporaryDirectory() as _td:
     _sr.close()
     with wave.open(str(Path(_td) / "mix.wav"), "rb") as _w:
         assert _w.getframerate() == 16000 and _w.getnframes() == 50 * 320
+import sherpa_onnx as _so
+assert hasattr(_so.OfflineRecognizer, "from_qwen3_asr") and hasattr(_so, "VadModel"), "内置环境缺少离线精修接口"
 print("RECORDER_OK")
 """
         dec = subprocess.run(

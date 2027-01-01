@@ -42,6 +42,7 @@
   - **机主自己也开麦玩**：支持「远端语音 + 我的麦克风」**双路混采**同时进转写，自己和队友的台词都不漏。
 - **为跑团设计的细节**：自动识别「骰点 / 理智（SAN）」标签并计数、中英混说（`d100`、`San check`）、实时字幕、点击即改字并标「已校对」、Markdown / TXT / JSON 一键导出。
 - **原音留存与一句话回听**：默认把采集到的原始声音同步存为 WAV（16kHz 单声道，约 110 MB/小时），与文字 `t0` 时间戳对齐；点任意段落旁的喇叭即可回听那句话的原声（Oopz 分轨并行下优先播该成员的独立声轨，多人抢话也能听清）。支持在线试听整段、下载全场 WAV 和分轨，关闭「保存原录音」开关后不再写新录音且已有文件绝不删除。
+- **离线精修重转（Qwen3-ASR-1.7B 大模型）**：跑完一场后可在历史记录点「精修」，滑出右侧精修面板，用高精度离线大模型重新识别已保存的原录音。Oopz 分轨录音自动按成员独立音轨逐人识别并锁定昵称（免声纹分离），混音录音自动匹配已注册声纹；支持专有名词热词（人物/地名/术语），结果另存独立精修稿、不覆盖原实时记录，可一键下载 Markdown。模型在「模型与识别引擎 → 精修重转」统一下载与管理；下载模型后无需额外环境即可用内置 Python（CPU）直接精修，配置可选的 `.venv-gpu` 后自动启用 CUDA GPU 加速（显存约 4.2GB）。
 - **不丢档、好迁移**：每段落定和每次编辑立即原子写盘；每次启动自动备份最近 10 份快照；**代码绝不删除你的主存档**。
 - **顺手的界面**：AI Studio 风格三栏布局，浅色 / 深色 / 跟随系统主题，模型抽屉一键下载校验模型，还有闲下来会结冰滑冰的「冰封湖」小彩蛋（可一键关闭）。
 
@@ -186,6 +187,20 @@ Oopz 监听桥以**你自己的 Oopz 账号**作为监听端进入语音频道�
 保存在 <code>sessions/recordings/存档同名文件夹/</code> 下：<code>mix.wav</code> 是全场混合原音，「全场分轨并行」模式的 <code>tracks/</code> 里还有每位成员的独立声轨。标准 16kHz 单声道 PCM WAV 每小时约 110 MB（分轨声轨另按说话人数占用）。在右侧「录制」设置里关闭<strong>「保存原录音」</strong>即可停止保存后续录音（录制中也可随时关/开），已保存的录音不会自动删除，不需要时手动删对应文件夹即可。
 </details>
 
+<details>
+<summary>7. 怎么用「离线精修重转」提升记录准确率？（可选大模型）</summary>
+<br>
+默认实时转写使用轻量流式 Zipformer 保证低延迟；跑完一场后，可以用离线大模型 <code>Qwen3-ASR-1.7B（int8）</code> 对已保存的原录音做事后精修。<br><br>
+<strong>零额外环境（内置 CPU 直接跑）</strong>：打开左上角「模型与识别引擎 → 精修重转」，下载约 2.5 GB 的精修模型（支持断点续传与 SHA-256 校验）。下载好后，在历史记录有原录音的卡片点「精修」（或在「导出」页点「离线精修重转」），右侧滑出精修面板，确认热词后点开始即可。软件会自动使用内置的 Python 与 <code>sherpa-onnx</code> 环境以 CPU 模式精修（实测约为 2 倍实时速度）。<br><br>
+<strong>可选：启用 NVIDIA GPU（CUDA）加速</strong>：如果电脑有 N 卡并希望更快（或减轻 CPU 负担），可在项目根目录用 Python 3.12 搭建独立环境 <code>.venv-gpu</code>（不会影响实时转写环境），搭建后精修面板会自动检测并切换为 GPU 加速（也可手动在面板内选择设备）：
+<pre><code># 前置条件：电脑装有官方 Python 3.12（64 位，非嵌入式压缩版），在项目根目录执行
+py -3.12 -m venv .venv-gpu
+# 2. 安装 GPU 版 sherpa-onnx 与依赖（Windows x64 + Python 3.12 官方 CUDA 12 / cuDNN 9 包）
+.venv-gpu\Scripts\python.exe -m pip install numpy "https://hf-mirror.com/csukuangfj2/sherpa-onnx-wheels/resolve/main/cuda/2.0.4/sherpa_onnx-2.0.4+cuda12.cudnn9-cp312-cp312-win_amd64.whl"
+# 3. 安装 CUDA 12 与 cuDNN 9 运行库（无需单独安装庞大 CUDA Toolkit，国内 PyPI 镜像即可）
+.venv-gpu\Scripts\python.exe -m pip install nvidia-cuda-runtime-cu12 nvidia-cublas-cu12 nvidia-cufft-cu12 nvidia-curand-cu12 nvidia-cuda-nvrtc-cu12 "nvidia-cudnn-cu12&gt;=9,&lt;10"</code></pre>
+精修稿保存在 <code>sessions/recordings/&lt;存档名&gt;/refined.json</code>，原实时记录不会被覆盖。命令行手动下载模型也可使用 <code>python tools/download_offline_asr.py</code>。
+
 ---
 
 ## 开发与构建
@@ -195,7 +210,7 @@ Oopz 监听桥以**你自己的 Oopz 账号**作为监听端进入语音频道�
 ```bash
 # 安装开发依赖并运行测试（所有测试均在临时目录隔离运行，不碰你的存档）
 pip install -r requirements-dev.txt
-pytest tests/test_unit.py -q      # 单元与回归测试（49 项）
+pytest tests/test_unit.py -q      # 单元与回归测试（55 项）
 python tests/e2e_ws.py            # 全链路 WebSocket + 真模型 E2E
 python tests/test_browser.py      # 无头 Chrome 浏览器交互验收（需本机装有 Chrome 或 Edge）
 
