@@ -295,6 +295,8 @@
         if (m.companion_mic_id !== undefined) S.state.companion_mic_id = m.companion_mic_id;
         if (m.parallel_mic_enabled !== undefined) S.state.parallel_mic_enabled = m.parallel_mic_enabled;
         if (m.parallel_mic_name !== undefined) S.state.parallel_mic_name = m.parallel_mic_name;
+        if (m.save_audio_enabled !== undefined) S.state.save_audio_enabled = m.save_audio_enabled;
+        if (m.audio !== undefined) S.state.audio = m.audio;
         if (m.vp_live !== undefined) S.vpLiveJob = m.vp_live;
         S.lastStatusAt = Date.now();
         renderStatusUI();
@@ -489,6 +491,8 @@
     renderOopzPanel();
     renderSpeakerStats();
     renderHistory();
+    renderSaveAudioUI();
+    renderExportAudioUI();
     $("navHistoryCount").textContent = String(S.sessions.length);
     renderLevel();
   }
@@ -673,6 +677,8 @@
     if ($("companionMicSection")) $("companionMicSection").hidden = isParallel;
     if ($("parallelMicSection")) $("parallelMicSection").hidden = !isParallel;
     renderParallelMicUI();
+    renderSaveAudioUI();
+    syncAudioButtonFlag();
     const on = !!S.state.companion_mic_enabled;
     const sw = $("swCompanionMic");
     setSwitchUI(sw, on);
@@ -872,7 +878,7 @@
 
   // ================================================================ 对话流渲染（增量）
   function turnSig(seg) {
-    return JSON.stringify([seg.id, seg.text, seg.speaker, seg.tags, seg.proofread, seg.vp_score, seg.vp_name]);
+    return JSON.stringify([seg.id, seg.text, seg.speaker, seg.tags, seg.proofread, seg.vp_score, seg.vp_name, hasCurrentAudio() ? 1 : 0]);
   }
 
   function renderTurnsAll() {
@@ -967,6 +973,7 @@
           ${tagHtml}${vpHtml}${proofHtml}
         </div>
         <div class="turn-actions">
+          ${hasCurrentAudio() ? `<button class="icon-btn sm" data-act="play" type="button" title="回听这段原声">${icon("i-volume")}</button>` : ""}
           <button class="icon-btn sm" data-act="proof" type="button" title="${seg.proofread ? "取消校对标记" : "标记已人工校对"}">${icon("i-check")}</button>
           <button class="icon-btn sm" data-act="edit" type="button" title="编辑文字">${icon("i-edit")}</button>
           <button class="icon-btn sm" data-act="vp" type="button" title="把这段话注册为声纹">${icon("i-wave")}</button>
@@ -986,6 +993,8 @@
       startInlineEdit(el, seg);
     });
     el.querySelector('[data-act="edit"]').addEventListener("click", () => startInlineEdit(el, seg));
+    const pb = el.querySelector('[data-act="play"]');
+    if (pb) pb.addEventListener("click", (ev) => { ev.stopPropagation(); playSegmentAudio(seg); });
     el.querySelector('[data-act="vp"]').addEventListener("click", () => openEnrollModal(seg));
     el.querySelector('[data-act="proof"]').addEventListener("click", () => {
       send({ cmd: "update_segment", id: seg.id, proofread: !seg.proofread });
@@ -1762,6 +1771,97 @@
   }
 
   // ================================================================ 历史与导出
+  function hasCurrentAudio() {
+    const a = S.state && S.state.audio;
+    return !!(a && a.available && (a.mix_url || (a.tracks || []).length));
+  }
+
+  function syncAudioButtonFlag() {
+    const af = hasCurrentAudio() ? "1" : "0";
+    if (S._audioBtnFlag !== af) {
+      const prev = S._audioBtnFlag;
+      S._audioBtnFlag = af;
+      if (prev !== undefined) renderTurnsPreservingView();
+    }
+  }
+
+  function renderSaveAudioUI() {
+    const sw = $("swSaveAudio");
+    if (sw && S.state) setSwitchUI(sw, S.state.save_audio_enabled !== false);
+    renderExportAudioUI();
+  }
+
+  function renderExportAudioUI() {
+    const sec = $("audioExportSection");
+    if (!sec || !S.state) return;
+    const a = S.state.audio;
+    if (!a || !a.available) { sec.hidden = true; return; }
+    sec.hidden = false;
+    const player = $("audioExportPlayer");
+    if (player && a.mix_url && player.dataset.curUrl !== a.mix_url) {
+      player.dataset.curUrl = a.mix_url;
+      player.src = a.mix_url;
+    }
+    const durEl = $("audioExportDur");
+    if (durEl) durEl.textContent = a.duration_seconds ? `已录约 ${fmtClock(a.duration_seconds)}` : "原音已就绪";
+    const box = $("audioExportActions");
+    if (!box) return;
+    const tracks = a.tracks || [];
+    const sig = JSON.stringify([a.download_url, a.mix_url, tracks.map((t) => [t.download_url, t.label])]);
+    if (box.dataset.sig === sig) return;
+    box.dataset.sig = sig;
+    let html = "";
+    if (a.download_url) html += `<a class="btn btn-sm primary-ghost" href="${esc(a.download_url)}" download>下载全场 WAV</a>`;
+    for (const t of tracks) {
+      html += `<a class="btn btn-sm" href="${esc(t.download_url)}" download title="下载该成员的独立声轨">${esc(t.label)} 分轨</a>`;
+    }
+    box.innerHTML = html;
+  }
+
+  function historyAudioHtml(a) {
+    const tracks = a.tracks || [];
+    let links = "";
+    if (a.download_url) links += `<a class="btn btn-sm" href="${esc(a.download_url)}" download>下载全场 WAV</a>`;
+    for (const t of tracks) {
+      links += `<a class="btn btn-sm" href="${esc(t.download_url)}" download>${esc(t.label)} 分轨</a>`;
+    }
+    return `<div class="hist-audio-wrap" data-audio-url="${esc(a.mix_url || "")}" hidden>` +
+      `<div class="hist-audio-links">${links}</div></div>`;
+  }
+
+  function playSegmentAudio(seg) {
+    if (!hasCurrentAudio()) return;
+    const a = S.state.audio;
+    let url = a.mix_url;
+    let srcLabel = "全场原音";
+    if (seg.lane_key && (a.tracks || []).length) {
+      const t = a.tracks.find((x) => x.lane_key === seg.lane_key);
+      if (t) { url = t.url; srcLabel = `${t.label} 独立声轨`; }
+    }
+    if (!url) return;
+    const el = $("audioPlayEl");
+    const bar = $("audioPlayBar");
+    if (!el || !bar) return;
+    const startAt = Math.max(0, Number(seg.t0 || 0) - 0.25);
+    S._playEndAt = Math.max(startAt + 0.5, Number(seg.t1 || seg.t0 || 0) + 0.45);
+    $("audioPlayTitle").textContent = seg.speaker ? `回听：${seg.speaker}` : "原声回听";
+    $("audioPlaySub").textContent = `${fmtShort(seg.t0)} – ${fmtShort(seg.t1)} · ${srcLabel}`;
+    bar.hidden = false;
+    const seekPlay = () => {
+      try { el.currentTime = startAt; } catch (_) {}
+      const pr = el.play();
+      if (pr && pr.catch) pr.catch(() => toast("点播放条上的播放键即可听到原声", "warn"));
+    };
+    if (el.dataset.curUrl !== url) {
+      el.dataset.curUrl = url;
+      el.src = url;
+      el.addEventListener("loadedmetadata", seekPlay, { once: true });
+      el.load();
+    } else {
+      seekPlay();
+    }
+  }
+
   function renderHistory() {
     const grid = $("historyGrid");
     if (!grid) return;
@@ -1788,7 +1888,9 @@
           <button class="btn btn-sm" data-h="md">MD</button>
           <button class="btn btn-sm" data-h="txt">TXT</button>
           <button class="btn btn-sm" data-h="json">JSON</button>
+          ${(item.audio && item.audio.available) ? `<button class="btn btn-sm" data-h="audio">原声</button>` : ""}
         </div>
+        ${(item.audio && item.audio.available) ? historyAudioHtml(item.audio) : ""}
       `;
       card.querySelector('[data-h="open"]').addEventListener("click", () => {
         if (send({ cmd: "load_session", file: item.file })) setView("live");
@@ -1796,6 +1898,24 @@
       card.querySelector('[data-h="md"]').addEventListener("click", () => downloadExport("md", item.file));
       card.querySelector('[data-h="txt"]').addEventListener("click", () => downloadExport("txt", item.file));
       card.querySelector('[data-h="json"]').addEventListener("click", () => downloadExport("json", item.file));
+      const hAudioBtn = card.querySelector('[data-h="audio"]');
+      if (hAudioBtn) {
+        hAudioBtn.addEventListener("click", () => {
+          const w = card.querySelector(".hist-audio-wrap");
+          if (!w) return;
+          w.hidden = !w.hidden;
+          const oldAu = w.querySelector("audio");
+          if (oldAu) { oldAu.pause(); oldAu.remove(); }
+          if (!w.hidden && w.dataset.audioUrl) {
+            const au = document.createElement("audio");
+            au.controls = true;
+            au.preload = "metadata";
+            au.src = w.dataset.audioUrl;
+            w.insertBefore(au, w.firstChild);
+            au.play().catch(() => {});
+          }
+        });
+      }
       grid.appendChild(card);
     }
   }
@@ -1941,6 +2061,27 @@
       const next = S.state.tags_enabled === false;
       send({ cmd: "set_tags_enabled", on: next });
     });
+    $("swSaveAudio").addEventListener("click", () => {
+      if (!S.state) return;
+      const next = S.state.save_audio_enabled === false;
+      if (send({ cmd: "set_save_audio", on: next })) {
+        toast(next ? "已开启原录音保存" : "已关闭原录音保存（已保存的录音和文字保留）");
+      }
+    });
+    $("btnAudioPlayClose").addEventListener("click", () => {
+      const el = $("audioPlayEl");
+      if (el) el.pause();
+      S._playEndAt = 0;
+      $("audioPlayBar").hidden = true;
+    });
+    $("audioPlayEl").addEventListener("timeupdate", () => {
+      const el = $("audioPlayEl");
+      if (S._playEndAt && el.currentTime >= S._playEndAt) {
+        el.pause();
+        S._playEndAt = 0;
+      }
+    });
+    $("audioPlayEl").addEventListener("seeking", () => { S._playEndAt = 0; });
     $("swPartial").addEventListener("click", () => {
       setPref("showPartial", !pref("showPartial", true));
       renderPrefsControls();

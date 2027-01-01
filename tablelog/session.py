@@ -1,8 +1,8 @@
 """会话状态机与业务中枢。
 
 所有公开方法线程安全。对外通过 emit(dict) 推送 JSON 事件给前端 Hub。
-磁盘只写文本、标签、发言人、时间戳、谱分数与声纹嵌入向量（192 维浮点，非音频），
-绝不写任何音频文件；任何代码路径都不删除 sessions/*.json。
+默认保存原始录音（WAV，位于 sessions/recordings/ 下，可在设置中关闭）以及文本、标签、发言人、
+时间戳与声纹向量；任何代码路径都不删除 sessions/*.json 或已生成的录音文件。
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import APP_FULL_NAME, __version__, archive, audio, config, exporter, models, tags
+from . import APP_FULL_NAME, __version__, archive, audio, config, exporter, models, recorder, tags
 from .asr import MultiLaneASR, StreamingASR
 from .voiceprint import VoiceprintEngine
 
@@ -76,6 +76,9 @@ class SessionManager:
         self._companion_mic_id = str(self._prefs.get("companion_mic_id") or "")
         self._parallel_mic_enabled = bool(self._prefs.get("parallel_mic_enabled", False))
         self._parallel_mic_name = str(self._prefs.get("parallel_mic_name") or "")
+        self._save_audio_enabled = bool(self._prefs.get("save_audio_enabled", True))
+        self._audio_rec: recorder.SessionAudioRecorder | None = None
+        self._audio_lock = threading.Lock()
         self._vp_live: dict | None = None   # 现场录声纹任务 {name, device_id, seconds, elapsed}
         self._vp_live_stop = threading.Event()
 
@@ -124,6 +127,7 @@ class SessionManager:
                 "companion_mic_id": self._companion_mic_id,
                 "parallel_mic_enabled": self._parallel_mic_enabled,
                 "parallel_mic_name": self._parallel_mic_name,
+                "save_audio_enabled": self._save_audio_enabled,
             })
         except Exception:
             pass
@@ -242,8 +246,12 @@ class SessionManager:
                 "companion_mic_id": self._companion_mic_id,
                 "parallel_mic_enabled": self._parallel_mic_enabled,
                 "parallel_mic_name": self._parallel_mic_name,
+                "save_audio_enabled": self._save_audio_enabled,
                 "vp_live": dict(self._vp_live) if self._vp_live else None,
             }
+        st["audio"] = recorder.list_audio_for_session(
+            self.sessions_dir, self._file_path.name if self._file_path else None
+        )
         self._emit(st)
 
     def _emit_sessions(self) -> None:
@@ -293,6 +301,10 @@ class SessionManager:
                 "companion_mic_id": self._companion_mic_id,
                 "parallel_mic_enabled": self._parallel_mic_enabled,
                 "parallel_mic_name": self._parallel_mic_name,
+                "save_audio_enabled": self._save_audio_enabled,
+                "audio": recorder.list_audio_for_session(
+                    self.sessions_dir, self._file_path.name if self._file_path else None
+                ),
                 "vp_live": dict(self._vp_live) if self._vp_live else None,
                 "silence_warn": self._silence_warn,
                 "silence_seconds": round(max(0.0, time.monotonic() - self._last_sound_at), 1) if self._status == "recording" else 0.0,
@@ -392,6 +404,10 @@ class SessionManager:
             self._acc_seconds = offset
             self._ensure_file_locked()
             self._save_locked()
+            audio_on = self._save_audio_enabled
+
+        if audio_on:
+            self._open_audio_recorder(offset)
 
         try:
             capture = self._make_capture_locked(self._source_id, speed)
@@ -400,6 +416,7 @@ class SessionManager:
                 self._status = "idle"
                 self._run_started_at = None
                 self._error = str(exc)
+            self._close_audio_recorder()
             self._asr.stop(finalize=False)
             self._emit({"type": "error", "message": str(exc)})
             self._emit_status()
@@ -461,6 +478,101 @@ class SessionManager:
             self._save_prefs_locked()
         self._emit_status()
 
+    def set_save_audio(self, on: bool) -> None:
+        """设置是否保存原录音（默认开启）。录制中也可切换：关闭立即停止写入并收尾 WAV 头，
+        重新开启则从当前会话时间轴位置继续写入；已有文件绝不删除。"""
+        need_close = False
+        open_offset: float | None = None
+        with self._lock:
+            self._save_audio_enabled = bool(on)
+            has_rec = self._audio_rec is not None
+            if not self._save_audio_enabled and has_rec:
+                need_close = True
+            elif self._save_audio_enabled and not has_rec and self._status in ("recording", "paused"):
+                open_offset = self._audio_position_locked()
+                self._ensure_file_locked()
+            self._save_prefs_locked()
+        if need_close:
+            self._close_audio_recorder()
+        if open_offset is not None:
+            self._open_audio_recorder(open_offset, start_paused=(self._status == "paused"))
+        self._emit_status()
+        self._emit_sessions()
+
+    def _audio_position_locked(self) -> float:
+        pos = self._acc_seconds
+        if self._status == "recording" and self._run_started_at is not None:
+            pos += max(0.0, time.monotonic() - self._run_started_at)
+        return max(0.0, pos)
+
+    def _open_audio_recorder(self, offset: float, start_paused: bool = False) -> None:
+        """打开（如尚未打开）当前会话的录音器；失败只告警，绝不影响文字转写。"""
+        with self._audio_lock:
+            if not self._save_audio_enabled or self._audio_rec is not None:
+                return
+            fpath = self._file_path
+            if fpath is None:
+                return
+            folder = recorder.recording_dir_for(self.sessions_dir, fpath.name)
+            parallel = self._source_id == PARALLEL_SOURCE_ID
+            mic_key = PARALLEL_LOCAL_MIC_KEY if (parallel and self._parallel_mic_enabled) else None
+            try:
+                rec = recorder.SessionAudioRecorder(
+                    folder, parallel=parallel, start_offset=offset, mic_key=mic_key
+                )
+                if parallel and mic_key:
+                    mic_label = self._parallel_mic_name.strip() or self._current_speaker or "我"
+                    rec.open_lane(mic_key, mic_label)
+                if start_paused:
+                    rec.set_paused(True)
+            except Exception as exc:
+                self._emit({"type": "error", "message": f"原录音文件创建失败（文字识别不受影响）：{exc}"})
+                return
+            self._audio_rec = rec
+
+    def _close_audio_recorder(self) -> None:
+        with self._audio_lock:
+            rec = self._audio_rec
+            self._audio_rec = None
+        if rec is not None:
+            try:
+                rec.close()
+            except Exception:
+                pass
+
+    def _set_audio_paused(self, paused: bool) -> None:
+        with self._audio_lock:
+            rec = self._audio_rec
+        if rec is not None:
+            try:
+                rec.set_paused(paused)
+            except Exception:
+                pass
+
+    def _audio_write_error(self, exc: Exception) -> None:
+        self._close_audio_recorder()
+        self._emit({"type": "error", "message": f"原录音写入中断已停止保存（文字识别不受影响，已写入部分已保存）：{exc}"})
+        self._emit_status()
+
+    def _on_parallel_capture_tick(self, frames: dict[str, bytes]) -> None:
+        with self._audio_lock:
+            rec = self._audio_rec
+        if rec is not None:
+            try:
+                rec.on_capture_tick(frames)
+            except Exception as exc:
+                self._audio_write_error(exc)
+
+    def _parallel_lane_open_with_audio(self, key: str, name: str) -> None:
+        with self._audio_lock:
+            rec = self._audio_rec
+        if rec is not None:
+            try:
+                rec.open_lane(key, name)
+            except Exception:
+                pass
+        self._parallel_lane_open(key, name)
+
     def _make_parallel_capture(self, should_pause):
         if self.oopz is None:
             raise RuntimeError("Oopz 监听桥未初始化")
@@ -468,11 +580,12 @@ class SessionManager:
             list_sources=self.oopz.parallel_sources,
             pull_source=self.oopz.pop_member_bytes,
             on_lane_frame=self._on_parallel_lane_frame,
-            on_lane_open=self._parallel_lane_open,
+            on_lane_open=self._parallel_lane_open_with_audio,
             on_lane_close=self._parallel_lane_close,
             on_level=self._on_level,
             on_error=self._on_capture_error,
             should_pause=should_pause,
+            on_tick=self._on_parallel_capture_tick,
         )
         if self._parallel_mic_enabled:
             mic_id = self._companion_mic_id or self._default_mic_id_locked()
@@ -536,11 +649,13 @@ class SessionManager:
             self._level = 0.0
             self._partial = ""
             self._save_locked()
+        self._set_audio_paused(True)
         self._emit({"type": "level", "level": 0.0})
         self._emit_status()
         self._emit({"type": "partial", "text": "", "t0": 0.0})
 
     def resume(self) -> None:
+        self._set_audio_paused(False)
         with self._lock:
             if self._status != "paused":
                 return
@@ -549,6 +664,10 @@ class SessionManager:
             self._last_sound_at = time.monotonic()
             self._silence_warn = False
             self._save_locked()
+            need_audio_open = self._save_audio_enabled and self._audio_rec is None
+            audio_offset = self._acc_seconds
+        if need_audio_open:
+            self._open_audio_recorder(audio_offset)
         self._emit_status()
 
     def stop(self) -> None:
@@ -566,6 +685,7 @@ class SessionManager:
             self._silence_warn = False
         if cap is not None:
             cap.stop()
+        self._close_audio_recorder()
         self._emit({"type": "level", "level": 0.0})
         self._emit_status()
         # 交给 ASR worker 冲刷最后一句后触发 ended -> idle
@@ -591,6 +711,7 @@ class SessionManager:
             if self._asr_parallel is not None and self._asr_parallel is not self._asr:
                 self._asr_parallel.close()
         finally:
+            self._close_audio_recorder()
             with self._lock:
                 if self._file_path is not None:
                     if self._status in ("recording", "paused", "stopping"):
@@ -643,6 +764,14 @@ class SessionManager:
         if need_silence_emit:
             self._emit({"type": "silence", "warn": False})
             self._emit_status()
+        if key == PARALLEL_LOCAL_MIC_KEY:
+            with self._audio_lock:
+                rec = self._audio_rec
+            if rec is not None:
+                try:
+                    rec.push_lane_pcm(key, pcm, self._parallel_mic_name or self._current_speaker)
+                except Exception as exc:
+                    self._audio_write_error(exc)
         if hasattr(eng, "feed_lane"):
             eng.feed_lane(key, pcm)
 
@@ -664,6 +793,13 @@ class SessionManager:
         if need_silence_emit:
             self._emit({"type": "silence", "warn": False})
             self._emit_status()
+        with self._audio_lock:
+            rec = self._audio_rec
+        if rec is not None:
+            try:
+                rec.push(data)
+            except Exception as exc:
+                self._audio_write_error(exc)
         self._asr.feed(data)
 
     def _on_level(self, level: float) -> None:
@@ -692,6 +828,7 @@ class SessionManager:
             self._save_locked()
         if cap is not None:
             cap.stop()
+        self._close_audio_recorder()
         if was_active:
             self._asr.stop(finalize=False)
         self._emit({"type": "error", "message": f"录音中断：{message}"})
@@ -744,6 +881,7 @@ class SessionManager:
                     self._sessions_last_emit = now
                     flush_sessions = True
             if force_idle:
+                self._close_audio_recorder()
                 try:
                     self._asr.stop(finalize=False)
                 except Exception:
@@ -801,6 +939,7 @@ class SessionManager:
                     "t1": round(max(float(ev.get("t0") or 0.0), float(ev.get("t1") or 0.0)), 2),
                     "text": text,
                     "speaker": fixed_spk or self._speaker_override_source or self._current_speaker,
+                    "lane_key": str(ev.get("lane_key") or ""),
                     "tags": tags.tag_text(text) if self._tags_enabled else [],
                     "proofread": False,
                     "manual_speaker": False,
@@ -843,6 +982,7 @@ class SessionManager:
                 else:
                     changed = False
             if changed:
+                self._close_audio_recorder()
                 self._emit({"type": "partial", "text": "", "t0": 0.0})
                 self._emit_status()
                 self._emit_sessions()
@@ -1258,6 +1398,7 @@ class SessionManager:
                     "t1": float(raw.get("t1") or 0),
                     "text": str(raw.get("text") or ""),
                     "speaker": str(raw.get("speaker") or "未标注"),
+                    "lane_key": str(raw.get("lane_key") or ""),
                     "tags": list(raw.get("tags") or []),
                     "proofread": bool(raw.get("proofread") or raw.get("edited")),
                     "manual_speaker": bool(raw.get("manual_speaker")),
@@ -1337,8 +1478,9 @@ def list_sessions(sessions_dir: Path | str, limit: int | None = None) -> list[di
 
     按 (mtime_ns, size) 缓存未修改文件的摘要：历史再长也不会每次落段重复解析全部旧 JSON。
     """
+    root_dir = Path(sessions_dir)
     out: list[dict] = []
-    files = archive.list_session_files(Path(sessions_dir))
+    files = archive.list_session_files(root_dir)
     for p in files:
         if limit is not None and len(out) >= limit:
             break
@@ -1351,7 +1493,9 @@ def list_sessions(sessions_dir: Path | str, limit: int | None = None) -> list[di
         with _SUMMARY_CACHE_LOCK:
             hit = _SUMMARY_CACHE.get(key)
         if hit is not None and hit[0] == mtime_ns and hit[1] == fsize:
-            out.append(dict(hit[2]))
+            cached = dict(hit[2])
+            cached["audio"] = recorder.list_audio_for_session(root_dir, p.name)
+            out.append(cached)
             continue
         try:
             doc = json.loads(p.read_text(encoding="utf-8"))
@@ -1385,5 +1529,6 @@ def list_sessions(sessions_dir: Path | str, limit: int | None = None) -> list[di
             if len(_SUMMARY_CACHE) > 2048:
                 _SUMMARY_CACHE.clear()
             _SUMMARY_CACHE[key] = (mtime_ns, fsize, dict(item))
+        item["audio"] = recorder.list_audio_for_session(root_dir, p.name)
         out.append(item)
     return out

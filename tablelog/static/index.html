@@ -55,6 +55,7 @@
   <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4l11-11-4-4L4 16v4z"/><path d="m13.5 6.5 4 4"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14"/></symbol>
   <symbol id="i-wave" viewBox="0 0 24 24"><path d="M4 10v4m4-8v12m4-15v20m4-15v10m4-7v4"/></symbol>
+  <symbol id="i-volume" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></symbol>
   <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3 2.5 20h19L12 3z"/><path d="M12 9v5m0 3h.01"/></symbol>
   <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14-4L4 9m0-5v5h5"/><path d="M4 13a8 8 0 0 0 14 4l2-2m0 5v-5h-5"/></symbol>
   <symbol id="i-reset" viewBox="0 0 24 24"><path d="M4.5 10a8 8 0 1 1 1.7 7.6M4.5 4.5V10h5.5"/></symbol>
@@ -310,6 +311,13 @@
           <input id="inputParallelMicName" class="input input-sm" style="margin-top:8px" placeholder="你的显示名字（留空用当前发言人）" maxlength="24" aria-label="机主声轨发言人名字">
         </div>
 
+        <div class="setting-row" id="saveAudioSection">
+          <div class="toggle-row">
+            <div><div class="setting-label">保存原录音</div><div class="setting-desc" id="saveAudioDesc">默认开启：原始声音存为 WAV 放在 sessions/recordings/ 下，与文字时间戳对齐；「全场分轨并行」还会为每人单独存一条独立声轨。关闭后不保存新录音，已有录音与文字绝不删除。</div></div>
+            <button class="switch" id="swSaveAudio" type="button" role="switch" aria-checked="true" aria-label="保存原录音"></button>
+          </div>
+        </div>
+
         <div class="setting-row" id="speakerModeSection">
           <div class="setting-head"><span class="setting-label">发言人识别方式</span></div>
           <div class="seg-tabs" role="group" aria-label="发言人识别方式">
@@ -452,6 +460,13 @@
           <svg class="icon chev-right"><use href="#i-chevron-right"/></svg>
         </button>
 
+        <div class="setting-row" id="audioExportSection" hidden>
+          <div class="setting-head" style="display:flex;justify-content:space-between;align-items:center"><span class="setting-label">本场原录音</span><span class="setting-desc" id="audioExportDur"></span></div>
+          <audio id="audioExportPlayer" controls preload="metadata" style="width:100%;margin-top:8px;height:36px"></audio>
+          <div class="setting-desc" style="margin-top:6px">原始录音保存在 sessions/recordings/ 下；段落右侧点喇叭可直接回听那一句话。</div>
+          <div id="audioExportActions" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px"></div>
+        </div>
+
         <div class="stats-grid">
           <div class="stat"><b id="expDur">00:00</b><span>时长</span></div>
           <div class="stat"><b id="expSegs">0</b><span>段落</span></div>
@@ -508,6 +523,18 @@
 <div id="modalOverlay" class="modal-overlay" hidden><div class="modal-card" id="modalCard" role="dialog" aria-modal="true"></div></div>
 <div id="toastBox" class="toast-box" aria-live="polite"></div>
 
+<div id="audioPlayBar" class="audio-play-bar" hidden>
+    <div class="app-audio-bar-main">
+      <div class="audio-play-text">
+        <div class="audio-play-title" id="audioPlayTitle">原声回听</div>
+        <div class="audio-play-sub" id="audioPlaySub"></div>
+      </div>
+      <audio id="audioPlayEl" controls preload="auto"></audio>
+    </div>
+    <button class="icon-btn" id="btnAudioPlayClose" type="button" title="关闭回听"><svg class="icon"><use href="#i-stop"/></svg></button>
+  </div>
+
 <script src="/static/app.js?v=20270101-ui2"></script>
+
 </body>
 </html>

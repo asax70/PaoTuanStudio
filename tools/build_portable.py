@@ -148,10 +148,12 @@ def usage_txt(ver: str, bundled_models: bool) -> str:
 2. 你的数据存在哪里？
 --------------------
 全部保存在这个解压目录内，不写到系统其它位置：
-  sessions/            跑团文字存档（以及 _backups/ 自动快照备份，保留最近 10 份）
+  sessions/            跑团文字存档（_backups/ 只备份文字 JSON，保留最近 10 份）
+  sessions/recordings/ 默认保存的原录音 WAV（按存档分文件夹；关闭「保存原录音」开关后不写新录音）
   voiceprints.json     声纹特征库（只存数值向量，不存录音）
   settings.json        界面与来源偏好
   oopz_credentials.json  你手动保存的 Oopz 凭据（如不使用 Oopz 监听则不会生成）
+原录音说明：默认开启保存（每小时约 110 MB），可在右侧「录制」里点「保存原录音」随时关闭；程序绝不自动删除已有录音，不需要时请手动清理该子目录。
 换电脑：整体拷贝这个文件夹即可；卸载：直接删除整个文件夹即可，无残留。
 
 3. 关于声音来源与分人
@@ -301,6 +303,17 @@ while rec.is_ready(s):
 txt = (rec.get_result(s) or "").strip()
 print("ASR_TEXT:", txt)
 assert len(txt) >= 2, "离线转写结果为空"
+
+from tablelog import recorder as rec_mod
+import tempfile
+with tempfile.TemporaryDirectory() as _td:
+    _sr = rec_mod.SessionAudioRecorder(Path(_td), parallel=False)
+    for _ in range(50):
+        _sr.push((np.sin(np.arange(320) * 0.1) * 10000).astype("<i2").tobytes())
+    _sr.close()
+    with wave.open(str(Path(_td) / "mix.wav"), "rb") as _w:
+        assert _w.getframerate() == 16000 and _w.getnframes() == 50 * 320
+print("RECORDER_OK")
 """
         dec = subprocess.run(
             [str(py_exe), "-I", "-B", "-c", decode_code],
@@ -309,8 +322,10 @@ assert len(txt) >= 2, "离线转写结果为空"
         )
         if dec.returncode != 0:
             raise RuntimeError(f"便携离线 ASR 实测失败：\n{dec.stdout}\n{dec.stderr}")
+        if "RECORDER_OK" not in dec.stdout:
+            raise RuntimeError(f"便携录音器自检未通过：\n{dec.stdout}\n{dec.stderr}")
         for line in dec.stdout.splitlines():
-            if line.startswith("ASR_TEXT") or line.startswith("VP available"):
+            if line.startswith(("ASR_TEXT", "VP available", "RECORDER_OK")):
                 log("自检 " + line)
 
         # 3. 直接调用便携包里的 start.bat（模拟用户双击）启动服务并请求 /api/state

@@ -33,7 +33,7 @@
 
 ## 4. 内置示例与测试音频
 
-- **示例二（`assets/demo_bilingual_human.wav`）与测试切片（`tests/fixtures/0.wav`–`3.wav`）**：源自 sherpa-onnx 官方仓库测试音频（Apache License 2.0），用于验证中英混说识别与双人声纹区分。程序运行时仅将其作为只读示例输入播放，**绝不落盘生成任何录音文件**。
+- **示例二（`assets/demo_bilingual_human.wav`）与测试切片（`tests/fixtures/0.wav`–`3.wav`）**：源自 sherpa-onnx 官方仓库测试音频（Apache License 2.0），用于验证中英混说识别与双人声纹区分。这些内置示例音频文件本身只读、不会被修改；进行录音记录时，程序默认把采集到的音频流另存为 `sessions/recordings/` 下的新 WAV 文件（可在录制设置中关闭原录音保存）。
 - **示例一（`assets/demo_trpg.wav`）**：由 `tools/build_demo_audio.py` 调用 Windows 本机 SAPI5 语音（Microsoft Huihui Desktop 中文女声与 Microsoft Zira Desktop 英文女声）离线合成，作为内置跑团情景试播素材，无第三方录音版权问题。
 
 ## 5. Agora Web SDK（仅 Oopz 监听页使用）

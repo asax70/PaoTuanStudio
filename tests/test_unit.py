@@ -1986,3 +1986,316 @@ def test_bridge_parallel_sources_and_device_list():
             bridge.capture_for("oopz:parallel", lambda _b: None)
     finally:
         bridge.stop()
+
+
+# ---------------------------------------------------------------- 原录音保存与回听
+def _sine_frame(val: int = 10000, n: int = 320) -> bytes:
+    import numpy as np
+    return np.full(n, val, dtype="<i2").tobytes()
+
+
+def test_audio_recorder_single_source_pause_resume_timeline(tmp_path: Path):
+    import wave
+    from tablelog import recorder as rec_mod
+
+    folder = tmp_path / "sessions" / "recordings" / "s1"
+    r1 = rec_mod.SessionAudioRecorder(folder, parallel=False, start_offset=0.0)
+    for _ in range(100):
+        r1.push(_sine_frame(10000))   # 2.0s
+    r1.set_paused(True)
+    for _ in range(50):
+        r1.push(_sine_frame(5000))    # 暂停期间写入应全部忽略
+    r1.set_paused(False)
+    for _ in range(50):
+        r1.push(_sine_frame(12000))   # 再录 1.0s，无暂停空白缝
+    r1.close()
+
+    r2 = rec_mod.SessionAudioRecorder(folder, parallel=False, start_offset=3.0)
+    for _ in range(50):
+        r2.push(_sine_frame(14000))   # 续录 1.0s，从第 3.0s 接续
+    r2.close()
+
+    with wave.open(str(folder / "mix.wav"), "rb") as w:
+        assert w.getframerate() == 16000 and w.getnchannels() == 1 and w.getsampwidth() == 2
+        assert w.getnframes() == 320 * 200, f"期望 4.0s（64000 样本），实际 {w.getnframes()}"
+        raw = w.readframes(w.getnframes())
+    import numpy as np
+    arr = np.frombuffer(raw, dtype="<i2")
+    assert int(arr[100]) == 10000
+    assert int(arr[32000 + 100]) == 12000, "暂停后接续位置样本不符"
+    assert int(arr[16000 * 3 + 100]) == 14000, "停止续录起点样本不符"
+
+    (tmp_path / "sessions" / "s1.json").write_text('{"segments": []}', encoding="utf-8")
+    info = rec_mod.list_audio_for_session(tmp_path / "sessions", "s1.json")
+    assert info["available"] is True and abs(info["duration_seconds"] - 4.0) < 0.01
+    assert rec_mod.resolve_audio_file(tmp_path / "sessions", "s1.json", "not-exist.wav") is None
+    try:
+        rec_mod.resolve_audio_file(tmp_path / "sessions", "../escape.json")
+        raise AssertionError("路径穿越应被拒绝")
+    except ValueError:
+        pass
+
+
+def test_audio_recorder_parallel_mix_tracks_gap_and_manifest(tmp_path: Path):
+    import wave
+    from tablelog import recorder as rec_mod
+
+    folder = tmp_path / "sessions" / "recordings" / "p1"
+    mic_key = "__local_mic__"
+    r = rec_mod.SessionAudioRecorder(folder, parallel=True, start_offset=0.0, mic_key=mic_key)
+    r.open_lane("u1", "阿杰")
+    r.open_lane("u2", "小美")
+    f1 = _sine_frame(3000)
+    f2 = _sine_frame(2000)
+    # 前 5 拍（0.1s）两人 + 机主麦都在
+    for _ in range(5):
+        r.push_lane_pcm(mic_key, _sine_frame(1000))
+        r.on_capture_tick({"u1": f1, "u2": f2})
+    # 接下来 25 拍（0.5s）u1 不在（离房/无帧），u2 继续说话
+    for _ in range(25):
+        r.on_capture_tick({"u2": f2})
+    # u1 回来再说 5 拍
+    for _ in range(5):
+        r.on_capture_tick({"u1": f1, "u2": f2})
+    r.close()
+
+    (tmp_path / "sessions" / "p1.json").write_text('{"segments": []}', encoding="utf-8")
+    info = rec_mod.list_audio_for_session(tmp_path / "sessions", "p1.json")
+    assert info["available"] is True and info["duration_seconds"] > 0.6
+    by_label = {t["label"]: t for t in info["tracks"]}
+    assert "阿杰" in by_label and "小美" in by_label
+
+    p_jie = rec_mod.resolve_audio_file(tmp_path / "sessions", "p1.json", by_label["阿杰"]["file"])
+    assert p_jie is not None
+    with wave.open(str(p_jie), "rb") as w:
+        import numpy as np
+        arr = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
+    assert int(arr[160]) == 3000, "阿杰声轨第 0 秒应有本人声音"
+    gap_mid = int((15 * 0.02) * 16000)  # 第 0.3s（阿杰离场空洞）应为静音
+    assert int(arr[gap_mid]) == 0, f"离场期间分轨应自动补静音，实际 {arr[gap_mid]}"
+    back_idx = int((33 * 0.02) * 16000)  # 阿杰回来后
+    assert int(arr[back_idx]) == 3000, "阿杰回房后位置应与全局时间轴对齐"
+
+    # 混音轨前段有三人叠加，强度应显著高于单人
+    with wave.open(str(folder / "mix.wav"), "rb") as w:
+        import numpy as np
+        m = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
+    assert int(m[160]) > 5000
+
+
+def test_parallel_lane_capture_on_tick_delivers_aligned_frames():
+    from tablelog.audio import ParallelLaneCapture
+    ticks: list[dict] = []
+    frames: list[tuple[str, bytes]] = []
+    lock = threading.Lock()
+
+    def list_sources():
+        return {"a": "A", "b": "B"}
+
+    def pull_source(k: str, n: int):
+        return _sine_frame(2000 if k == "a" else 4000) * 2
+
+    cap = ParallelLaneCapture(
+        list_sources, pull_source,
+        lambda k, f: (lock.acquire(), frames.append((k, f)), lock.release()),
+        lambda k, nm: None, lambda k: None,
+        on_tick=lambda d: (lock.acquire(), ticks.append(d), lock.release()),
+    )
+    cap.start()
+    try:
+        time.sleep(0.35)
+    finally:
+        cap.stop()
+        cap.join(timeout=2)
+    assert ticks and all(len(v) == 640 for t in ticks for v in t.values()), "每拍回调应给出 640B 标准帧"
+
+
+def test_session_save_audio_default_toggle_persistence_and_http_range(tmp_path: Path, monkeypatch):
+    import socket
+    import threading
+    import time
+    import wave
+    import uvicorn
+    import httpx
+    from tablelog import models as models_mod, server as tl_server
+    from tablelog.session import list_sessions
+
+    monkeypatch.setattr(models_mod, "missing_asr_files", lambda *a, **k: [])
+
+    class StubASR:
+        dropped_frames = 0
+
+        def __init__(self, mgr):
+            self.mgr = mgr
+            self._run = 0
+
+        def start(self, offset: float = 0.0):
+            self._run += 1
+            return self._run
+
+        def feed(self, data):
+            pass
+
+        def stop(self, finalize: bool = True):
+            run = self._run
+
+            def done():
+                self.mgr._on_asr_event({"type": "ended", "run": run}, engine="single")
+
+            threading.Thread(target=done, daemon=True).start()
+
+        def close(self):
+            pass
+
+    class FakeCap:
+        def __init__(self, on_frame, should_pause):
+            self.on_frame = on_frame
+            self.should_pause = should_pause
+            self._stop = threading.Event()
+            self.frames = 0
+            self.th = None
+
+        def start(self):
+            def loop():
+                import time as _t
+                while not self._stop.is_set():
+                    if not self.should_pause():
+                        self.frames += 1
+                        self.on_frame(_sine_frame(9000))
+                    _t.sleep(0.02)
+
+            self.th = threading.Thread(target=loop, daemon=True)
+            self.th.start()
+
+        def stop(self):
+            self._stop.set()
+            if self.th:
+                self.th.join(timeout=2)
+
+    mgr = _make_mgr(tmp_path)
+    assert mgr.snapshot()["save_audio_enabled"] is True, "默认必须开启原录音保存"
+    stub = StubASR(mgr)
+    mgr._asr_single = stub
+    mgr._asr = stub
+    holder: dict[str, FakeCap] = {}
+    monkeypatch.setattr(mgr, "_make_capture_locked", lambda s, sp: holder.setdefault(
+        "cap", FakeCap(lambda b: mgr._on_frame(b), lambda: mgr._status == "paused")
+    ))
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    app = tl_server.create_app(session=mgr, host="127.0.0.1", port=port)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", access_log=False))
+    th = threading.Thread(target=server.run, daemon=True)
+    th.start()
+
+    try:
+        deadline = time.time() + 8
+        while time.time() < deadline and not server.started:
+            time.sleep(0.05)
+        assert server.started
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=5, trust_env=False) as client:
+            mgr.start("fake-mic")
+            time.sleep(0.4)
+            mgr.pause()
+            time.sleep(0.3)
+            mgr.resume()
+            time.sleep(0.4)
+            mgr.stop()
+            deadline = time.time() + 4
+            while time.time() < deadline and mgr.snapshot()["status"] != "idle":
+                time.sleep(0.05)
+            assert mgr.snapshot()["status"] == "idle"
+            fname = mgr.snapshot()["file"]
+            cap1 = holder["cap"]
+            # 换掉 cap 以便下轮重新生成（monkeypatch 已缓存 setdefault）
+            monkeypatch.setattr(mgr, "_make_capture_locked", lambda s, sp: FakeCap(
+                lambda b: mgr._on_frame(b), lambda: mgr._status == "paused"
+            ))
+
+            audio = mgr.snapshot()["audio"]
+            assert audio["available"] is True
+            wav_p = tmp_path / "sessions" / "recordings" / Path(fname).stem / "mix.wav"
+            with wave.open(str(wav_p), "rb") as w:
+                sec1 = w.getnframes() / 16000.0
+            assert 0.5 < sec1 < 1.5, f"录音时长应接近有效录制时长约 0.8s，实际 {sec1}s"
+
+            r = client.get(f"/api/sessions/{fname}/audio")
+            assert r.status_code == 200 and r.content[:4] == b"RIFF" and "audio/wav" in r.headers["content-type"]
+            rr = client.get(f"/api/sessions/{fname}/audio", headers={"Range": "bytes=0-63"})
+            assert rr.status_code == 206 and len(rr.content) == 64
+            rd = client.get(f"/api/sessions/{fname}/audio", params={"download": True})
+            assert rd.status_code == 200 and "attachment" in rd.headers.get("content-disposition", "")
+            assert client.get(f"/api/sessions/{fname}/audio", params={"track": "evil.wav"}).status_code == 404
+            assert client.get(f"/api/sessions/{fname}/audio", params={"track": "../mix.wav"}).status_code == 404
+
+            # 录制中随时关闭/重新开启
+            mgr.start("fake-mic")
+            time.sleep(0.25)
+            mgr.set_save_audio(False)
+            assert mgr.snapshot()["save_audio_enabled"] is False
+            with wave.open(str(wav_p), "rb") as w:
+                mid = w.getnframes()
+            time.sleep(0.25)
+            with wave.open(str(wav_p), "rb") as w:
+                after = w.getnframes()
+            assert mid == after, "关闭开关后录音应立即停止增长"
+            mgr.set_save_audio(True)
+            assert mgr.snapshot()["save_audio_enabled"] is True
+            time.sleep(0.25)
+            mgr.stop()
+            deadline = time.time() + 4
+            while time.time() < deadline and mgr.snapshot()["status"] != "idle":
+                time.sleep(0.05)
+            assert mgr.snapshot()["status"] == "idle"
+            with wave.open(str(wav_p), "rb") as w:
+                final_frames = w.getnframes()
+            assert final_frames > after, "重新开启后录音应继续写入"
+
+            # 持久化到 settings.json：关掉的偏好在新建 SessionManager 后仍保持关闭
+            mgr.set_save_audio(False)
+            mgr2 = _make_mgr(tmp_path)
+            try:
+                assert mgr2.snapshot()["save_audio_enabled"] is False
+            finally:
+                mgr2.shutdown()
+            summ = list_sessions(tmp_path / "sessions")
+            assert any(it["audio"]["available"] for it in summ)
+    finally:
+        server.should_exit = True
+        th.join(timeout=5)
+        mgr.shutdown()
+
+
+def test_parallel_recorder_reopen_preserves_manifest_labels_without_reopen_event(tmp_path: Path):
+    """录制中关闭再开启「保存原录音」：新录音器实例不会收到采集器重发的 on_lane_open，
+    也必须从 tracks.json 恢复昵称与原文件名，且不把暂无声成员从清单里漏掉。"""
+    from tablelog import recorder as rec_mod
+
+    folder = tmp_path / "s"
+    r1 = rec_mod.SessionAudioRecorder(folder, parallel=True)
+    r1.open_lane("u1001", "阿杰")
+    r1.open_lane("u2002", "小美")
+    for _ in range(10):
+        r1.on_capture_tick({"u1001": _sine_frame(3000), "u2002": _sine_frame(2000)})
+    r1.close()
+
+    # 重开（期间小美暂未发声，但后续帧回调由采集器按每拍给出阿杰帧）
+    r2 = rec_mod.SessionAudioRecorder(folder, parallel=True)
+    for _ in range(10):
+        r2.on_capture_tick({"u1001": _sine_frame(3000)})
+    r2.close()
+
+    import json
+    manifest = json.loads((folder / "tracks.json").read_text(encoding="utf-8"))
+    by_key = {t["lane_key"]: t for t in manifest["tracks"]}
+    assert by_key["u1001"]["label"] == "阿杰", f"重开后昵称被重置：{by_key}"
+    assert by_key["u2002"]["label"] == "小美", "暂无声成员不应从清单丢失昵称"
+    assert Path(by_key["u1001"]["file"]).stem.startswith("阿杰"), "文件名 slug 应保持稳定"
+
+    # 分轨文件内容连续可读且两段都保留（第二段写在接点，未截掉第一段）
+    import wave
+    with wave.open(str(folder / "tracks" / by_key["u1001"]["file"]), "rb") as w:
+        secs = w.getnframes() / 16000.0
+    assert secs >= 0.18, f"续写后分轨文件被截坏：{secs}s"

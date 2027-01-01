@@ -392,9 +392,10 @@ class MultiLaneASR:
         pad_samples = int(config.SAMPLE_RATE * config.FINAL_PADDING_SECONDS)
         pad_sec = pad_samples / config.SAMPLE_RATE
 
-        def make_state(speaker: str, clock: float, run_id: int) -> dict:
+        def make_state(speaker: str, clock: float, run_id: int, lane_key: str = "") -> dict:
             return {
                 "speaker": speaker,
+                "lane_key": str(lane_key or ""),
                 "stream": recognizer.create_stream(),
                 "clock": float(clock),
                 "run": run_id,
@@ -410,6 +411,7 @@ class MultiLaneASR:
                     "type": "final",
                     "run": st["run"],
                     "speaker": st["speaker"],
+                    "lane_key": st.get("lane_key") or "",
                     "source_fixed_speaker": True,
                     "text": text,
                     "t0": round(float(t0_val), 3),
@@ -443,7 +445,7 @@ class MultiLaneASR:
                     active_run = run
                     for key, spk in specs:
                         if key not in lanes:
-                            lanes[key] = make_state(spk, offset, run)
+                            lanes[key] = make_state(spk, offset, run, key)
                     self._start_evt.set()
                     continue
 
@@ -452,7 +454,7 @@ class MultiLaneASR:
                     if active_run is None:
                         continue
                     if key not in lanes:
-                        lanes[key] = make_state(speaker, clock_offset, active_run)
+                        lanes[key] = make_state(speaker, clock_offset, active_run, key)
                     elif speaker and lanes[key]["speaker"] != speaker:
                         lanes[key]["speaker"] = speaker
                     continue
@@ -497,6 +499,7 @@ class MultiLaneASR:
                                 "type": "final",
                                 "run": run,
                                 "speaker": st["speaker"],
+                                "lane_key": st.get("lane_key") or "",
                                 "source_fixed_speaker": True,
                                 "text": text,
                                 "t0": round(st["seg_start"] if st["seg_start"] is not None else frame_start, 3),

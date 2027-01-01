@@ -197,15 +197,28 @@ def main() -> int:
         assert all(t0s[i] >= t0s[i - 1] - 0.05 for i in range(1, len(t0s))), "段落时间戳非单调递增"
         print(f"[OK] F2/F3/F22/F23/F30 断句落段与标签统计：{st1['stats']['segments']} 段，骰点 {st1['stats']['dice']}，理智 {st1['stats']['san']}，时间轴单调")
 
-        # N1 隐私：磁盘只有 JSON，没有任何录音文件
-        disk_files = [p for p in sessions_dir.rglob("*") if p.is_file()]
-        non_json = [p.name for p in disk_files if p.suffix != ".json"]
-        assert not non_json, f"磁盘出现了非 JSON 文件（疑似录音）：{non_json}"
+        # N1 原音留存：默认开启原录音（WAV 存于 sessions/recordings/ 下），时间轴与文字对齐且支持 HTTP Range 回放
+        import wave as _wave
+        assert st1.get("save_audio_enabled") is True and st1.get("audio", {}).get("available") is True, "默认应开启并生成原录音"
+        assert not list(sessions_dir.glob("*.wav")), "根目录不应散落 wav，录音应在 recordings/ 子目录"
         main_jsons = list(sessions_dir.glob("*.json"))
         assert len(main_jsons) >= 1
         doc_disk = json.loads(main_jsons[0].read_text(encoding="utf-8"))
         assert len(doc_disk["segments"]) == st1["stats"]["segments"]
-        print("[OK] F25/N1 段落自动落盘，磁盘零录音文件，启动备份机制存在")
+        wav_path = sessions_dir / "recordings" / Path(main_jsons[0].name).stem / "mix.wav"
+        assert wav_path.is_file(), f"未找到会话原录音：{wav_path}"
+        with _wave.open(str(wav_path), "rb") as _w:
+            assert _w.getframerate() == 16000 and _w.getnchannels() == 1 and _w.getsampwidth() == 2
+            wav_secs = _w.getnframes() / 16000.0
+        assert wav_secs >= 1.0 and abs(wav_secs - st1["duration_seconds"]) < 8.0, f"录音时长与时间轴不符：wav={wav_secs}s doc={st1['duration_seconds']}s"
+        audio_url = base_http + f"/api/sessions/{main_jsons[0].name}/audio"
+        with urllib.request.urlopen(audio_url, timeout=15) as _r:
+            body = _r.read()
+            assert body[:4] == b"RIFF" and len(body) == wav_path.stat().st_size
+        req = urllib.request.Request(audio_url, headers={"Range": "bytes=0-63"})
+        with urllib.request.urlopen(req, timeout=15) as _r:
+            assert _r.status == 206 and len(_r.read()) == 64, "录音接口应支持 HTTP Range 供进度条拖动"
+        print(f"[OK] F25/N1 段落自动落盘；默认原录音 WAV 已保存（{wav_secs:.1f}s）并支持在线回听与 Range 拖动")
 
         # ---------- F5 编辑校对 + 立即写盘 + 历史摘要实时刷新（F30） ----------
         seg0 = st1["segments"][0]
@@ -276,6 +289,25 @@ def main() -> int:
         assert cont_segs[0]["t0"] >= prev_max_t1 - 1.5, f"续读时间轴未连续：prev_t1={prev_max_t1}, new_t0={cont_segs[0]['t0']}"
         assert set(p.name for p in sessions_dir.glob("*.json")) == before_files, "续录生成了新文件而非接续原 Log"
         print(f"[OK] F3/F27 续录接续同一文件与原时间轴（上次结束 {prev_max_t1}s → 续录起始 {cont_segs[0]['t0']}s）")
+
+        # ---------- 原录音开关：关闭后不保存新录音，重新打开恢复，已有录音不删 ----------
+        wav_before = sorted(str(x) for x in (sessions_dir / "recordings").rglob("*.wav"))
+        c.send({"cmd": "set_save_audio", "on": False})
+        c.until(lambda m: m["type"] == "status" and m.get("save_audio_enabled") is False, timeout=10)
+        c.send({"cmd": "new_session"})
+        snap_off = c.until(lambda m: m["type"] == "snapshot_full", timeout=10)
+        c.send({"cmd": "start", "device": "demo:trpg", "speed": 4})
+        c.until(lambda m: m["type"] == "status" and m["status"] == "recording", timeout=30)
+        time.sleep(1.8)
+        c.send({"cmd": "stop"})
+        c.until(lambda m: m["type"] == "status" and m["status"] == "idle", timeout=30)
+        st_off = http_json(base_http + "/api/state")["state"]
+        assert st_off["save_audio_enabled"] is False and st_off["audio"]["available"] is False, "关闭原录音开关后仍保存了录音"
+        wav_after = sorted(str(x) for x in (sessions_dir / "recordings").rglob("*.wav"))
+        assert wav_after == wav_before, "关闭期间产生了新的 WAV 或删除了旧录音"
+        c.send({"cmd": "set_save_audio", "on": True})
+        c.until(lambda m: m["type"] == "status" and m.get("save_audio_enabled") is True, timeout=10)
+        print("[OK] 原录音开关关闭后不保存新录音且不删旧文件，重新开启恢复")
 
         # ---------- F36 WebSocket 断开后录音不中断，重连自动恢复 ----------
         c.send({"cmd": "new_session"})

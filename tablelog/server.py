@@ -20,7 +20,7 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import APP_FULL_NAME, __version__, archive, config, exporter, models
+from . import APP_FULL_NAME, __version__, archive, config, exporter, models, recorder
 from .oopz.bridge import OopzBridge
 from .session import DEFAULT_SPEAKERS, SessionManager, StartCancelled, list_sessions
 
@@ -236,6 +236,8 @@ def create_app(session: SessionManager | None = None, oopz_bridge: OopzBridge | 
                 await asyncio.to_thread(
                     mgr.set_parallel_mic, bool(cmd.get("on")), str(name) if name is not None else None
                 )
+            elif action == "set_save_audio":
+                await asyncio.to_thread(mgr.set_save_audio, bool(cmd.get("on")))
             elif action == "set_title":
                 await asyncio.to_thread(mgr.set_title, cmd.get("title") or "")
             elif action == "set_speaker":
@@ -372,6 +374,27 @@ def create_app(session: SessionManager | None = None, oopz_bridge: OopzBridge | 
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         return _export_response(doc, fmt)
+
+    @app.get("/api/sessions/{file}/audio")
+    async def api_session_audio(file: str, track: str | None = None, download: bool = False):
+        mgr: SessionManager = app.state.session
+
+        def _resolve():
+            try:
+                return recorder.resolve_audio_file(mgr.sessions_dir, file, track)
+            except Exception:
+                return None
+
+        path = await asyncio.to_thread(_resolve)
+        if path is None:
+            return JSONResponse({"error": "找不到该存档的原录音文件"}, status_code=404)
+        dl_name = None
+        if download:
+            stem = Path(file).stem
+            suffix = Path(track).stem if track else "全场原音"
+            dl_name = f"{stem}-{suffix}.wav"
+        # FileResponse 原生支持 HTTP Range，浏览器 <audio> 可直接拖动进度条；关闭期间录到一半的 WAV 也可正常播放
+        return FileResponse(path, media_type="audio/wav", filename=dl_name)
 
     @app.get("/api/models/download")
     async def api_model_download_status():

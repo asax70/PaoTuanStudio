@@ -680,7 +680,8 @@ class ParallelLaneCapture(BaseCapture):
                  on_lane_open: Callable[[str, str], None],
                  on_lane_close: Callable[[str], None],
                  on_level: LevelFn | None = None, on_error: ErrorFn | None = None,
-                 should_pause: Callable[[], bool] | None = None) -> None:
+                 should_pause: Callable[[], bool] | None = None,
+                 on_tick: Callable[[dict[str, bytes]], None] | None = None) -> None:
         super().__init__()
         self.name = "tablelog-parallel-lanes"
         self._list_sources = list_sources
@@ -691,6 +692,7 @@ class ParallelLaneCapture(BaseCapture):
         self._on_level = on_level
         self._on_error = on_error
         self._should_pause = should_pause or (lambda: False)
+        self._on_tick = on_tick
         self._mic_cap = None
 
     def attach_mic(self, mic_cap) -> None:
@@ -777,6 +779,7 @@ class ParallelLaneCapture(BaseCapture):
                             last_names.pop(k, None)
 
                 max_ui = 0.0
+                tick_frames: dict[str, bytes] = {}
                 for k, buf in list(bufs.items()):
                     more = b""
                     try:
@@ -803,6 +806,7 @@ class ParallelLaneCapture(BaseCapture):
                             buf.clear()
 
                     if emitted is not None and not self._stop_evt.is_set():
+                        tick_frames[k] = emitted
                         try:
                             self._on_lane_frame(k, emitted)
                         except Exception:
@@ -810,6 +814,12 @@ class ParallelLaneCapture(BaseCapture):
                         ui, _, _ = pcm_level_and_energy(emitted)
                         if ui > max_ui:
                             max_ui = ui
+
+                if self._on_tick and not self._stop_evt.is_set():
+                    try:
+                        self._on_tick(tick_frames)
+                    except Exception:
+                        pass
 
                 if self._on_level and time.monotonic() - last_level >= 0.1:
                     last_level = time.monotonic()

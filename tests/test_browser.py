@@ -52,9 +52,16 @@ def main() -> int:
         with sync_playbook_browser() as browser:
             ctx = browser.new_context(viewport={"width": 1600, "height": 1000}, accept_downloads=True)
             page = ctx.new_page()
-            page.on("pageerror", lambda e: js_errs.append(str(e)))
-            page.on("console", lambda m: js_errs.append(m.text) if m.type == "error" else None)
-            page.on("request", lambda r: ext_reqs.append(r.url) if not r.url.startswith(("http://127.0.0.1", "data:", "blob:")) else None)
+            page.on("pageerror", lambda e: (js_errs.append(str(e)), print("[PAGEERROR]", e, flush=True)))
+            page.on("console", lambda m: (js_errs.append(m.text), print("[CONSOLE-ERR]", m.text, flush=True)) if m.type == "error" else None)
+            pending_reqs = set()
+            def _on_req(r):
+                pending_reqs.add(r.url)
+                if not r.url.startswith(("http://127.0.0.1", "data:", "blob:")):
+                    ext_reqs.append(r.url)
+            page.on("request", _on_req)
+            page.on("requestfinished", lambda r: pending_reqs.discard(r.url))
+            page.on("requestfailed", lambda r: pending_reqs.discard(r.url))
 
             page.goto(base, wait_until="networkidle")
             page.wait_for_timeout(500)
@@ -75,7 +82,10 @@ def main() -> int:
             page.keyboard.press("Control+P")
             page.wait_for_timeout(300)
 
-            page.reload(wait_until="networkidle")
+            try:
+                page.reload(wait_until="networkidle", timeout=15000)
+            except Exception as _re:
+                raise AssertionError(f"reload networkidle 超时，未完成请求：{sorted(pending_reqs)}") from _re
             page.wait_for_timeout(500)
             assert page.inner_text("#statusCardTitle") == "正在记录", "刷新页面后录音未继续"
             page.keyboard.press("Control+Enter")  # 停止
@@ -102,7 +112,15 @@ def main() -> int:
             page.fill(".turn-edit-area", "这是人工校对后的内容：过一个 SAN 理智检定。")
             page.keyboard.press("Enter")
             page.wait_for_timeout(500)
-            assert page.locator(".meta-badge.proof").count() >= 1
+            if page.locator(".meta-badge.proof").count() < 1:
+                diag = page.evaluate("""() => ({
+                    taCount: document.querySelectorAll('.turn-edit-area').length,
+                    taValue: document.querySelector('.turn-edit-area') ? document.querySelector('.turn-edit-area').value : null,
+                    active: document.activeElement ? document.activeElement.outerHTML.slice(0, 120) : null,
+                    firstTurn: document.querySelector('.turn') ? document.querySelector('.turn').innerText : null,
+                    toasts: Array.from(document.querySelectorAll('.toast')).map(t => t.textContent),
+                })""")
+                raise AssertionError(f"行内编辑 Enter 未生效：{diag}")
             tags_on = page.locator(".tag-dice, .tag-san").count()
             page.click("#swTags")
             page.wait_for_timeout(400)
@@ -129,10 +147,81 @@ def main() -> int:
             page.wait_for_timeout(500)
             assert page.inner_text("#statusCardTitle") == "待机就绪", "标题输入框按 Ctrl+Enter 不应启动录音"
             # 刷新页面（snapshot 快照重绘）后，Run 主按钮文案与录音/续录状态一致
-            page.reload(wait_until="networkidle")
+            try:
+                page.reload(wait_until="networkidle", timeout=15000)
+            except Exception as _re:
+                raise AssertionError(f"reload networkidle 超时，未完成请求：{sorted(pending_reqs)}") from _re
             page.wait_for_timeout(400)
             assert page.inner_text("#runBtnLabel") == "继续记录", f"刷新后 Run 按钮文案未同步：{page.inner_text('#runBtnLabel')}"
             print("[OK] 快捷键隔离：行内编辑与标题框内 Ctrl+Enter 不会误触全局开始/停止录音；刷新后 Run 按钮状态同步")
+
+            # 2.6 原录音默认开启、开关持久化、段落原声回听、导出区与历史卡片播放器
+            page.click('.seg-btn[data-tab="run"]')
+            page.wait_for_timeout(200)
+            assert page.get_attribute("#swSaveAudio", "aria-checked") == "true", "保存原录音开关默认应开启"
+            # 刚跑完示例场（默认录音已落盘），段落操作栏应有回听按钮
+            assert page.locator('.turn [data-act="play"]').count() >= 5, "有原录音时段落应显示回听按钮"
+            page.locator('.turn [data-act="play"]').first.evaluate("b => b.click()")
+            page.wait_for_selector("#audioPlayBar:not([hidden])", timeout=5000)
+            page.wait_for_function(
+                "() => { const a = document.getElementById('audioPlayEl'); return a && !a.paused && a.readyState >= 2; }",
+                timeout=10000,
+            )
+            assert "/api/sessions/" in page.get_attribute("#audioPlayEl", "src")
+            page.wait_for_timeout(600)
+            cur_t = page.evaluate("document.getElementById('audioPlayEl').currentTime")
+            assert cur_t > 0, "回听播放器 currentTime 未推进（未真正播放）"
+            shots_dir = Path(tempfile.gettempdir()) / "paotuan_audio_ui_shots"
+            shots_dir.mkdir(exist_ok=True)
+            page.screenshot(path=str(shots_dir / "segment_playback.png"))
+            page.click("#btnAudioPlayClose")
+            page.wait_for_timeout(200)
+            assert page.is_hidden("#audioPlayBar")
+
+            # 导出 Tab 原录音播放器
+            page.click('.seg-btn[data-tab="export"]')
+            page.wait_for_timeout(200)
+            assert page.is_visible("#audioExportSection")
+            exp_src = page.evaluate("document.getElementById('audioExportPlayer').getAttribute('src') || ''")
+            assert "/audio" in exp_src, f"导出区原音播放器 src 异常：{exp_src}"
+            page.click('.seg-btn[data-tab="run"]')
+            page.wait_for_timeout(150)
+
+            # 开关切换关闭 -> 刷新持久化 -> 再打开 -> 刷新持久化
+            page.click("#swSaveAudio")
+            page.wait_for_timeout(400)
+            assert page.get_attribute("#swSaveAudio", "aria-checked") == "false"
+            try:
+                page.reload(wait_until="networkidle", timeout=15000)
+            except Exception as _re:
+                raise AssertionError(f"reload networkidle 超时，未完成请求：{sorted(pending_reqs)}") from _re
+            page.wait_for_timeout(600)
+            assert page.get_attribute("#swSaveAudio", "aria-checked") == "false", "关闭原录音偏好刷新后未保持"
+            page.click("#swSaveAudio")
+            page.wait_for_timeout(400)
+            assert page.get_attribute("#swSaveAudio", "aria-checked") == "true"
+            try:
+                page.reload(wait_until="networkidle", timeout=15000)
+            except Exception as _re:
+                raise AssertionError(f"reload networkidle 超时，未完成请求：{sorted(pending_reqs)}") from _re
+            page.wait_for_timeout(600)
+            assert page.get_attribute("#swSaveAudio", "aria-checked") == "true", "开启原录音偏好刷新后未保持"
+
+            # 历史记录卡片「原声」展开
+            page.click('[data-nav="history"]')
+            page.wait_for_selector('.hist-card [data-h="audio"]', timeout=8000)
+            page.locator('.hist-card [data-h="audio"]').first.click()
+            page.wait_for_timeout(300)
+            assert page.locator(".hist-card .hist-audio-wrap").first.is_visible()
+            page.wait_for_selector(".hist-card .hist-audio-wrap audio", timeout=5000)
+            page.locator('.hist-card [data-h="audio"]').first.click()
+            page.wait_for_timeout(200)
+            assert page.locator(".hist-card .hist-audio-wrap audio").count() == 0, "收起原声后应销毁 audio 释放连接"
+            shots_dir2 = shots_dir
+            page.screenshot(path=str(shots_dir2 / "history_audio.png"))
+            page.click('[data-nav="live"]')
+            page.wait_for_timeout(300)
+            print("[OK] 原录音默认开启 + 开关刷新持久化 + 段落原声真实播放 + 导出区/历史卡播放器")
 
             # 3. 声纹注册弹窗（F13/F14）
             page.locator('.turn[data-seg-id="2"] [data-act="vp"]').click()
@@ -153,13 +242,19 @@ def main() -> int:
                 const p = JSON.parse(localStorage.getItem('tablelogUserPreference') || '{}');
                 p.theme = 'dark'; localStorage.setItem('tablelogUserPreference', JSON.stringify(p));
             }""")
-            page.reload(wait_until="networkidle")
+            try:
+                page.reload(wait_until="networkidle", timeout=15000)
+            except Exception as _re:
+                raise AssertionError(f"reload networkidle 超时，未完成请求：{sorted(pending_reqs)}") from _re
             assert "dark-theme" in page.get_attribute("html", "class")
             page.evaluate("""() => {
                 const p = JSON.parse(localStorage.getItem('tablelogUserPreference') || '{}');
                 p.theme = 'light'; localStorage.setItem('tablelogUserPreference', JSON.stringify(p));
             }""")
-            page.reload(wait_until="networkidle")
+            try:
+                page.reload(wait_until="networkidle", timeout=15000)
+            except Exception as _re:
+                raise AssertionError(f"reload networkidle 超时，未完成请求：{sorted(pending_reqs)}") from _re
             assert "light-theme" in page.get_attribute("html", "class")
             print("[OK] F33 浅色/深色主题持久化生效")
 
@@ -316,7 +411,10 @@ def main() -> int:
 
             # 开关关闭刷新后持久保持关闭，测试后恢复开启
             page.click("#swIdleLake")
-            page.reload(wait_until="networkidle")
+            try:
+                page.reload(wait_until="networkidle", timeout=15000)
+            except Exception as _re:
+                raise AssertionError(f"reload networkidle 超时，未完成请求：{sorted(pending_reqs)}") from _re
             page.wait_for_timeout(300)
             assert page.locator("#swIdleLake").get_attribute("aria-checked") == "false", "关闭冰湖动画后刷新应持久保持关闭"
             page.click("#swIdleLake")
