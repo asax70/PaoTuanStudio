@@ -1,0 +1,207 @@
+<div align="center">
+
+# 跑团Studio
+
+**跑团语音实时转文字与发言人归属工作台 · 完全本地离线运行**
+
+把线下围桌讨论或线上语音房里的声音实时变成可校对的跑团文字 Log，自动标出骰点与理智检定，分清是谁在说话，收团一键导出。
+
+![平台](https://img.shields.io/badge/平台-Windows%2010%20%2F%2011-blue?style=flat-square)
+![本地离线](https://img.shields.io/badge/识别-100%25%20本地离线-success?style=flat-square)
+![Python](https://img.shields.io/badge/Python-3.12-blue?style=flat-square)
+[![Release](https://img.shields.io/github/v/release/asax70/PaoTuanStudio?style=flat-square&color=orange)](https://github.com/asax70/PaoTuanStudio/releases/latest)
+
+</div>
+
+<p align="center">
+  <img src="docs/screenshots/light-workbench.png" alt="跑团Studio 工作台" width="96%">
+</p>
+
+<details>
+<summary>查看更多截图：深色主题 · 声纹归属 · 模型面板 · 冰湖彩蛋</summary>
+<br>
+<p align="center">
+  <img src="docs/screenshots/dark-workbench.png" alt="深色主题" width="48%">
+  <img src="docs/screenshots/voiceprint-light.png" alt="声纹自动归属" width="48%">
+</p>
+<p align="center">
+  <img src="docs/screenshots/model-selection-light.png" alt="模型选择面板" width="48%">
+  <img src="docs/screenshots/frozen-lake-light.png" alt="闲置冰湖小动画" width="48%">
+</p>
+</details>
+
+---
+
+## 为什么用它
+
+- **完全本地离线**：识别用 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 流式 Zipformer（中英双语 int8），声纹用 3D-Speaker CAM++。音频不出本机、识别过程不联网，运行**不保存任何录音文件**（磁盘只写文本与 192 维声纹数值向量）。
+- **线上线下都接得住**：本机麦克风围桌录音、Windows WASAPI「系统声音内录」（KOOK / QQ 语音 / 腾讯会议等都能录，无需外放），以及 **Oopz 语音房按人分路监听**。
+- **发言人分得清**：
+  - 线下：可**手动指定身份**（选谁说谁），也可先注册声纹再**自动识别人**；
+  - Oopz：选某位成员独立音轨时直接锁定**平台昵称**零误差，也可混音后靠声纹分人；
+  - **机主自己也开麦玩**：支持「远端语音 + 我的麦克风」**双路混采**同时进转写，自己和队友的台词都不漏。
+- **为跑团设计的细节**：自动识别「骰点 / 理智（SAN）」标签并计数、中英混说（`d100`、`San check`）、实时字幕、点击即改字并标「已校对」、Markdown / TXT / JSON 一键导出。
+- **不丢档、好迁移**：每段落定和每次编辑立即原子写盘；每次启动自动备份最近 10 份快照；**代码绝不删除你的主存档**。
+- **顺手的界面**：AI Studio 风格三栏布局，浅色 / 深色 / 跟随系统主题，模型抽屉一键下载校验模型，还有闲下来会结冰滑冰的「冰封湖」小彩蛋（可一键关闭）。
+
+---
+
+## 快速开始（Windows 10 / 11 64 位）
+
+### 方式一：便携压缩包（推荐，无需安装 Python）
+
+1. 前往 [**Releases 最新发布页**](https://github.com/asax70/PaoTuanStudio/releases/latest) 下载 `PaoTuanStudio-v*-windows-x64-portable.zip`。
+2. **完整解压整个压缩包**到本地目录（**建议纯英文路径**，例如 `D:\TableLog\`）。不要只在压缩软件预览窗口里双击文件。
+3. 双击文件夹里的 **`start.bat`**，稍候会自动在浏览器打开 `http://127.0.0.1:8750` 工作台。
+
+> **关于首次启动**
+> - **内置模型版**：压缩包已包含语音模型（约 189 MB）与声纹模型（27 MB），解压即用，首次启动**不需要联网下载模型**。
+> - **精简版**：若 Release 同时提供不含模型的精简包，首次运行 `start.bat` 会自动从国内镜像下载模型并校验 SHA-256（只下一次，之后永久离线可用）。
+> - 第一次双击若弹出 Windows SmartScreen 蓝色提示，点 **「更多信息」→「仍要运行」**（开源代码与内嵌 Python 未购买商业签名证书，属正常现象）。
+
+### 方式二：从源码运行（适合二次开发）
+
+1. 安装 **Python 3.12**（安装时勾选 *Add Python to PATH*）。
+2. 克隆仓库并双击 **`start.bat`**：脚本会自动创建 `.venv`、从清华镜像安装依赖并启动服务（首次自动下载模型）。
+3. 也可以手动执行：
+
+   ```bash
+   py -3.12 -m venv .venv
+   .venv\Scripts\python -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+   .venv\Scripts\python run.py
+   ```
+
+### 运行要求与命令行参数
+
+- 系统：**Windows 10 / 11 64 位**（内录依赖 WASAPI 环回；麦克风采集跨平台可用）。
+- 使用 Oopz 按人监听需本机装有 **Chrome 或 Edge** 浏览器（后台无头运行，不外放声音）。
+- 在 `start.bat` 后可直接追加参数，例如：
+
+  ```bash
+  start.bat --port 9000 --strict-port   # 指定端口且被占用时直接报错不顺延
+  start.bat --no-browser                # 不自动打开浏览器（只启动后台服务）
+  ```
+
+  > 默认只监听 `127.0.0.1`（仅本机访问）。不要用 `--host 0.0.0.0` 暴露到局域网或公网。
+
+---
+
+## 场景速查：该选哪个声音来源和模式？
+
+右侧「录制」页选择即可，录制中来源锁定，停止后可随时更换。
+
+| 场景 | 声音来源 | 同时混入我的麦克风 | 发言人识别方式 | 开始前准备 |
+|---|---|---|---|---|
+| **线下围桌 · 手动点名** | 本机麦克风 | 无需开 | **手动指定身份** | 点选当前发言人再开口；换人先点身份胶囊 |
+| **线下围桌 · 自动分人** | 本机麦克风 | 无需开 | **声纹自动识别人** | 「标注 → 现场录声纹」给每人对着麦录 6 秒 |
+| **线上只听不说**（机主是记录者） | `Oopz · 全员混音` 或 `系统声音（内录）` | 关 | **声纹自动识别人** | 给每位队友提前录好声纹（Oopz 成员旁可一键「录声纹」） |
+| **线上自己也开麦玩**（机主是玩家） | `Oopz · 全员混音` 或 `系统声音（内录）` | **开**（选你的麦，建议戴耳机） | **声纹自动识别人** | 除了队友声纹，也要用自己的麦克风给自己录一份声纹 |
+| **只想精确录某一个人** | `Oopz · 某人`（独立音轨） | 关 | 平台昵称固定（无需声纹） | 无需准备，段落直接标 TA 的 Oopz 昵称 |
+
+**小技巧**
+- 在录制页点击某个身份胶囊时，若声纹自动开着会自动切回「手动指定身份」，保证你指定谁说就记谁，不被声纹猜人覆盖。
+- **先注册声纹**有两种方式：「标注」页的「现场录声纹」直接录 6 秒（无需先产生段落），或点已有段落右侧的声纹图标注册。同名多录几段会自动融合特征、更准。
+- 常用快捷键：`Ctrl + Enter` 开始 / 停止记录，`Ctrl + P` 暂停 / 继续，`Enter` 保存行内编辑，`Esc` 取消编辑或关闭弹窗。
+- 想不接麦克风先试试效果？点左侧「示例试跑」：一套 37 秒跑团对白演示自动打标签，一套 35 秒双人真人中英混说演示声纹分人。
+
+<details>
+<summary>界面一览：三栏结构说明</summary>
+<br>
+
+- **左栏（导航）**：现场记录、历史记录（全部存档卡片、打开继续 / 续录 / 导出）、内置示例试跑、导出与快捷跳转；底部切换主题。
+- **中间（对话流 + 底部输入区）**：实时字幕预览、逐段 `[mm:ss]` 时间戳、发言人标签与骰点 / 理智徽标、相似度角标、已校对标记；点文字直接改、点发言人改派、右侧图标可注册声纹 / 校对 / 删除段落。
+- **右栏（录制 / 标注 / 导出）**：
+  - **录制**：声音来源、混入我的麦克风、发言人识别方式、标签与显示开关、字号、Oopz 语音房连接卡片；
+  - **标注**：当前发言人与候选名单、声纹自动归属开关与阈值、现场录声纹与已注册声纹管理；
+  - **导出**：Markdown（带排版与标签）、纯文本（`.txt`）、结构化（`.json`）一键下载与本场统计。
+
+</details>
+
+---
+
+## Oopz 语音房接入（可选）
+
+Oopz 监听桥以**你自己的 Oopz 账号**作为监听端进入语音频道，订阅每位成员各自的独立音轨（基于社区公开的非官方网关协议）：
+
+- **凭据获取**：登录 `https://web.oopz.cn`，按 `F12` 在控制台运行仓库里的 [`docs/oopz_extract.js`](docs/oopz_extract.js)，把输出的 JSON 粘贴到软件「录制 → Oopz 语音房监听 → 填写凭据」即可（含 `person_uid`、登录签名、`device_id`、RSA 私钥，脚本自动抓取填入）。
+- **使用与排障**：域 ID、频道 ID 从 Oopz 网页地址栏复制。完整步骤、凭据过期处理、Token 自动续期与常见问题见 **[docs/Oopz接入指南.md](docs/Oopz接入指南.md)**。
+
+> ⚠️ **注意事项**
+> - Oopz 接口属于非官方方案，平台更新协议后可能失效；请仅用于你自己参与的跑团记录，尊重他人隐私与平台规则。
+> - 监听期间你的账号以监听端身份留在该语音房：如果你在 Oopz 桌面客户端手动切去别的语音频道，可能把监听端顶下线（重连即可）。
+> - 凭据文件只保存在本机 `oopz_credentials.json`（已被 `.gitignore` 排除），**不要上传到公开仓库或发给别人**。Oopz 接口属于第三方非官方协议，稳定性受平台策略与接口变动影响；如遇连接失败或昵称显示为「成员+尾号」的情况，可按上方接入指南中的排障表处理。
+
+---
+
+## 隐私与数据安全
+
+- 服务默认只监听 `127.0.0.1`，WebSocket 与模型下载接口校验本机同源 `Origin`（防止恶意网页跨站操控本机录音），不做账号登录，请勿暴露公网。
+- 音频只在本机内存中流转并实时识别，**不落盘、不上传**；主工作台零外部字体 / CDN 请求。
+- 所有存档写入 `sessions/*.json`（便携版就在解压目录内），采用临时文件 + `fsync` + 原子替换；启动自动备份最近 10 份快照到 `sessions/_backups/`。
+- **便携版数据跟着文件夹走**：`sessions/`、`voiceprints.json`、`settings.json` 都在解压目录内。换电脑整体复制文件夹即可，卸载直接删除整个文件夹。
+
+---
+
+## 常见问题
+
+<details>
+<summary>1. 双击 start.bat 闪退，或提示端口被占用怎么办？</summary>
+<br>
+先看黑色命令行窗口里的文字。默认端口 8750 被占用时软件会自动顺延到 8751、8752…… 并在窗口打印真实地址。若想固定端口或排查多开冲突，可用 <code>start.bat --port 8753 --strict-port</code>。便携版请务必<strong>完整解压后再运行</strong>，不要在 zip 预览窗口里直接双击 bat。
+</details>
+
+<details>
+<summary>2. 线上语音团「几乎听不到声音」或录不到自己说话？</summary>
+<br>
+顶部黄色横幅是「无声守望」，持续约 8 秒无有效声音时提醒检查：① 麦克风是否被系统/语音软件静音；② 内录是否选中了正在出声的扬声器对应的 Loopback；③ 如果是纯「内录」或「Oopz 混音」而你自己在开麦说话，因为扬声器不会外放你自己的声音，你的台词会被漏掉——请打开<strong>「同时混入我的麦克风」</strong>。
+</details>
+
+<details>
+<summary>3. 声纹为什么认错人，或者没自动标名字？</summary>
+<br>
+声纹基于音色相似度（默认阈值 0.50）：没注册过声纹的人不会被认出；阈值过高容易漏认、过低容易误认，可在「标注」页调整。同一人多录几段（每次 ≥ 1.2 秒清晰说话）能显著提高准确率。<strong>多人同时抢话重叠时</strong>声音混在一起，转写与声纹都会受影响，建议事后点发言人名字手动改派（改派过的段落以后不再被声纹自动改动）。
+</details>
+
+<details>
+<summary>4. 模型下载失败或想手动校验模型？</summary>
+<br>
+默认优先 ModelScope 国内镜像，失败自动换镜像重试（ModelScope / hf-mirror / HuggingFace 官方源），支持 <code>.part</code> 断点续传。网络恢复后重新双击 <code>start.bat</code> 即可续传；也可在页面右上模型卡片打开的「模型与识别引擎」面板里点下载与 SHA-256 校验按钮。
+</details>
+
+<details>
+<summary>5. 没有独立声卡能录线上语音吗？</summary>
+<br>
+可以。Windows 10/11 自带 WASAPI 回环采集（「系统声音（内录）」），直接截取声卡输出，不需要「立体声混音」驱动，也不用外放给麦克风收音。
+</details>
+
+---
+
+## 开发与构建
+
+技术栈：Python 3.12 · FastAPI + WebSocket（`uvicorn`）· sherpa-onnx（流式 ASR + CAM++ 声纹）· soundcard（WASAPI 麦克风与环回）· 原生 HTML/CSS/JS 前端（零构建、无框架依赖）。
+
+```bash
+# 安装开发依赖并运行测试（所有测试均在临时目录隔离运行，不碰你的存档）
+pip install -r requirements-dev.txt
+pytest tests/test_unit.py -q      # 单元与回归测试（39 项）
+python tests/e2e_ws.py            # 全链路 WebSocket + 真模型 E2E
+python tests/test_browser.py      # 无头 Chrome 浏览器交互验收（需本机装有 Chrome 或 Edge）
+
+# 构建「解压即用」便携压缩包到 dist/release/（需 Python 3.12，打包后自动做中文路径离线自检）
+python tools/build_portable.py
+```
+
+- 模块结构、WebSocket 指令协议、状态机与 功能实现与测试对照表见 **[docs/开发指南.md](docs/开发指南.md)**。
+- 发布到 GitHub（本机打包上传 Releases / 打 tag 自动打包）的完整步骤见 **[docs/发布指南.md](docs/发布指南.md)**。
+
+---
+
+## 许可证与致谢
+
+本项目代码基于 **[MIT License](LICENSE)** 开源。
+
+- 本项目引用的第三方模型、框架与素材各自遵循其原始许可证，详见 **[docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md)**（sherpa-onnx、Zipformer 模型、3D-Speaker CAM++ 模型均为 Apache-2.0；Oopz 监听页本地内嵌的 Agora Web SDK 版权归声网 Agora 所有，仅用于本机监听页，主界面完全不加载）。
+- **致谢**：
+  - 语音与声纹推理框架 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)（k2-fsa）与 [3D-Speaker](https://github.com/modelscope/3D-Speaker)（阿里巴巴 DAMO 团队）；
+  - Oopz 非官方网关与签名方案参考了社区开源项目 [Oopzbot](https://github.com/DawningW/Oopzbot)；
+  - 界面布局与闲置「冰封湖」小动画参考了 Google AI Studio 公开前端实现的视觉与节奏参数，画布动画与全部业务代码均为本项目自写实现。

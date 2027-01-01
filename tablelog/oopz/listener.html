@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>跑团Studio Oopz 监听器</title>
+<!-- 本地内嵌 Agora Web SDK，不依赖任何外部 CDN -->
+<script src="/static/vendor/AgoraRTC_N-production.js"></script>
+<style>
+  body { font: 12px/1.6 "Microsoft YaHei", sans-serif; background: #14161a; color: #9fd3a8; margin: 0; padding: 12px; }
+  #status { white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div id="status">Oopz 监听器启动中…</div>
+<script>
+"use strict";
+const statusEl = document.getElementById("status");
+function log(msg) {
+  const line = new Date().toLocaleTimeString() + " " + msg;
+  statusEl.textContent = (line + "\n" + statusEl.textContent).slice(0, 4000);
+}
+
+let ws = null;
+let client = null;
+let ctx = null;
+const tracks = new Map();     // agoraUid -> {src, node, gain}
+const buffers = new Map();    // agoraUid -> Int16Array[]
+let joining = false;
+
+function wsSend(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(obj));
+  }
+}
+
+// AudioWorklet：把浏览器音频流按 20ms（320 样本）切帧，线性重采样到 16 kHz 单声道
+const WORKLET_SRC = `
+class TableLogTap extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    this.inRate = (options.processorOptions && options.processorOptions.rate) || 48000;
+    this.ratio = this.inRate / 16000;
+    this.outBuf = [];
+    this.inCount = 0;
+    this.pos = 0;
+    this.prev = 0;
+    this.hasPrev = false;
+  }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (!ch || ch.length === 0) return true;
+    for (let i = 0; i < ch.length; i++) {
+      const s = ch[i];
+      if (this.hasPrev) {
+        while (this.pos < 1) {
+          const frac = this.pos;
+          const val = this.prev + (s - this.prev) * frac;
+          const v = Math.max(-1, Math.min(1, val));
+          this.outBuf.push(Math.round(v < 0 ? v * 32768 : v * 32767));
+          this.pos += this.ratio;
+        }
+        this.pos -= 1;
+      } else {
+        this.pos = this.ratio;
+      }
+      this.prev = s;
+      this.hasPrev = true;
+    }
+    // 严格每次投递 320 样本（20ms = 640 字节）整数帧，余下样本留给下一次
+    while (this.outBuf.length >= 320) {
+      const out = new Int16Array(this.outBuf.splice(0, 320));
+      this.port.postMessage(out.buffer, [out.buffer]);
+    }
+    return true;
+  }
+}
+registerProcessor("tablelog-tap", TableLogTap);
+`;
+
+async function ensureContext() {
+  if (!ctx) {
+    ctx = new AudioContext();
+    const blob = new Blob([WORKLET_SRC], { type: "application/javascript" });
+    await ctx.audioWorklet.addModule(URL.createObjectURL(blob));
+  }
+  if (ctx.state === "suspended") {
+    try { await ctx.resume(); } catch (e) {}
+  }
+  return ctx;
+}
+
+async function attachTrack(agoraUid, audioTrack) {
+  try {
+    detachTrack(agoraUid);
+    const ac = await ensureContext();
+    const rawTrack = audioTrack.getMediaStreamTrack();
+    if (!rawTrack) throw new Error("音轨 MediaStreamTrack 为空");
+    const src = ac.createMediaStreamSource(new MediaStream([rawTrack]));
+    const node = new AudioWorkletNode(ac, "tablelog-tap", {
+      processorOptions: { rate: ac.sampleRate },
+      numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1]
+    });
+    // 静音 Gain 接 destination：保证 AudioWorklet 被音频时钟驱动，同时绝不外放出声
+    const gain = ac.createGain();
+    gain.gain.value = 0;
+    buffers.set(String(agoraUid), []);
+    node.port.onmessage = (ev) => {
+      const arr = new Int16Array(ev.data);
+      const key = String(agoraUid);
+      const list = buffers.get(key);
+      if (!list) return;
+      list.push(arr);
+      flushPcm(key);
+    };
+    src.connect(node);
+    node.connect(gain);
+    gain.connect(ac.destination);
+    tracks.set(String(agoraUid), { src, node, gain });
+    log("已接入成员音轨 uid=" + agoraUid);
+  } catch (e) {
+    log("接入音轨失败 " + agoraUid + ": " + e.message);
+  }
+}
+
+function flushPcm(key) {
+  const list = buffers.get(key);
+  if (!list || !list.length) return;
+  let total = 0;
+  for (const a of list) total += a.length;
+  if (total < 1600) return;  // 攒够 100ms（1600 样本）发一批，降低消息频率
+  const merged = new Int16Array(total);
+  let off = 0;
+  for (const a of list) { merged.set(a, off); off += a.length; }
+  // 循环排空所有完整批次（单次上限 8 批防爆卡），不足 100ms 的余量保留，绝不丢弃也不落后积压
+  let start = 0;
+  let batches = 0;
+  while (merged.length - start >= 1600 && batches < 8) {
+    const batch = merged.subarray(start, start + 1600);
+    const bytes = new Uint8Array(batch.buffer, batch.byteOffset, batch.byteLength);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    wsSend({ type: "pcm", uid: String(key), pcm: btoa(bin) });
+    start += 1600;
+    batches++;
+  }
+  const rest = merged.subarray(start);
+  buffers.set(key, rest.length ? [rest] : []);
+}
+
+function detachTrack(agoraUid) {
+  const key = String(agoraUid);
+  const t = tracks.get(key);
+  if (t) {
+    try { t.src.disconnect(); t.node.disconnect(); t.gain.disconnect(); } catch (e) {}
+    tracks.delete(key);
+  }
+  buffers.delete(key);
+}
+
+async function leaveRoom() {
+  for (const k of Array.from(tracks.keys())) detachTrack(k);
+  if (client) {
+    try { await client.leave(); } catch (e) {}
+    client = null;
+  }
+}
+
+async function joinRoom(appId, channel, token, uid) {
+  if (joining) return;
+  joining = true;
+  try {
+    await leaveRoom();
+    client = AgoraRTC.createClient({ mode: "rtc", codec: "vp8", audioCodec: "opus" });
+    client.on("user-published", async (user, mediaType) => {
+      wsSend({ type: "user-published", uid: String(user.uid) });
+      if (mediaType !== "audio") return;
+      try {
+        await client.subscribe(user, "audio");
+        await attachTrack(user.uid, user.audioTrack);
+      } catch (e) {
+        log("订阅音轨失败 " + user.uid + ": " + e.message);
+        wsSend({ type: "track-error", uid: String(user.uid), message: e.message });
+      }
+    });
+    client.on("user-unpublished", (user, mediaType) => {
+      if (mediaType === "audio") {
+        detachTrack(user.uid);
+        wsSend({ type: "user-unpublished", uid: String(user.uid) });
+      }
+    });
+    client.on("user-joined", (user) => {
+      wsSend({ type: "user-joined", uid: String(user.uid) });
+    });
+    client.on("user-left", (user) => {
+      detachTrack(user.uid);
+      wsSend({ type: "user-left", uid: String(user.uid) });
+    });
+    client.on("token-privilege-will-expire", () => {
+      wsSend({ type: "need-token", reason: "will-expire" });
+    });
+    client.on("token-privilege-did-expire", () => {
+      wsSend({ type: "need-token", reason: "did-expire" });
+    });
+    const assigned = await client.join(appId, String(channel), token || null, uid || null);
+    log("已加入频道 " + channel + "，本端 Agora UID=" + assigned);
+    wsSend({ type: "ready", uid: String(assigned) });
+  } catch (e) {
+    log("加入频道失败: " + (e && e.message ? e.message : String(e)));
+    wsSend({ type: "join-failed", message: e && e.message ? e.message : String(e) });
+  } finally {
+    joining = false;
+  }
+}
+
+async function renewToken(newToken) {
+  if (!client) return;
+  try {
+    await client.renewToken(newToken);
+    log("Agora Token 已续期");
+    wsSend({ type: "token-renewed" });
+  } catch (e) {
+    log("续期 Token 失败: " + e.message);
+    wsSend({ type: "renew-failed", message: e.message });
+  }
+}
+
+function connectWs() {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(proto + "://" + location.host + "/ws/oopz");
+  ws.onopen = () => {
+    log("已连接本地服务桥接通道");
+    wsSend({ type: "hello" });
+  };
+  ws.onmessage = (ev) => {
+    let m;
+    try { m = JSON.parse(ev.data); } catch (e) { return; }
+    if (m.type === "join") joinRoom(m.appId, m.channel, m.token, m.uid);
+    else if (m.type === "leave") leaveRoom();
+    else if (m.type === "renew") renewToken(m.token);
+  };
+  ws.onclose = () => {
+    log("桥接连接断开，2 秒后重连");
+    setTimeout(connectWs, 2000);
+  };
+}
+connectWs();
+window.addEventListener("beforeunload", () => { try { if (client) client.leave(); } catch (e) {} });
+</script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+# 运行依赖（推荐 Python 3.12，Windows 优先）
+sherpa-onnx>=2.0.4,<3
+soundcard>=0.4.6,<0.6
+numpy>=2.0,<3
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
+# Oopz 网关 RSA 请求签名
+cryptography>=43,<51
+# 自动化测试额外依赖见 requirements-dev.txt

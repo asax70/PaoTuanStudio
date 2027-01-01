@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 虚拟环境
+.venv/
+venv/
+
+# 模型权重（首次运行自动下载，体积大不入库）
+models/
+
+# 用户数据与隐私文件（绝不入库）
+sessions/
+voiceprints.json
+settings.json
+oopz_credentials.json
+.cache/
+
+# 便携包构建产物（上传到 Releases，不入 git）
+dist/
+
+# 日志与临时文件
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 编辑器
+.vscode/
+.idea/
+.workbuddy/
+*.miora
